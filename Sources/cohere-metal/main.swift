@@ -25,6 +25,7 @@ func readAudio(_ path: String) throws -> [Float] {
     guard let converter = AVAudioConverter(from: file.processingFormat, to: target) else {
         throw NSError(domain: "audio", code: 1, userInfo: [NSLocalizedDescriptionKey: "cannot convert \(path) to 16 kHz mono"])
     }
+    converter.downmix = true  // mix every channel into the mono output; the default keeps only the first
     let inCapacity: AVAudioFrameCount = 1 << 16
     let input = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: inCapacity)!
     var samples: [Float] = []

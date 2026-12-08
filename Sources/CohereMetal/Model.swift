@@ -24,6 +24,27 @@ public final class Model {
         let eos: Int
         let max_length: Int
         let prompts: [String: [Int]]
+        let languages: [String: Int]?
+
+        /// Cohere Transcribe 2.0 language token IDs (fallback for index.json files exported before `languages` was written).
+        static let defaultLanguageTokens: [String: Int] = [
+            "ar": 28, "auto": 21, "de": 76, "el": 77, "en": 62, "es": 169, "fr": 69,
+            "it": 97, "ja": 98, "ko": 110, "nl": 60, "pl": 148, "pt": 149, "vi": 194, "zh": 50,
+        ]
+
+        func prompt(mode: String, language: String) throws -> [Int] {
+            guard var ids = prompts[mode], !ids.isEmpty else {
+                throw EngineError.badModel("missing prompt for mode '\(mode)'")
+            }
+            let langTable = languages ?? Self.defaultLanguageTokens
+            guard let langID = langTable[language.lowercased()] else {
+                let supported = langTable.keys.sorted().joined(separator: ", ")
+                throw EngineError.badModel("unsupported language '\(language)' (supported: \(supported))")
+            }
+            // The final prompt token selects the target language (<|en|>, <|auto|>, ...).
+            ids[ids.count - 1] = langID
+            return ids
+        }
     }
 
     struct Entry: Decodable {

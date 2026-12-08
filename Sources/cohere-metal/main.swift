@@ -5,10 +5,11 @@ import Foundation
 let usage = """
 cohere-metal: Cohere Transcribe 2.0 Nano on the Mac's GPU.
 
-  cohere-metal transcribe [--verbatim] [--timing] <audio>...
+  cohere-metal transcribe [--verbatim] [--language CODE] [--timing] <audio>...
       Prints the transcript of each file (any format macOS can read: wav, m4a, mp3, flac, ...).
       --verbatim keeps fillers and false starts; the default is clean text.
-  cohere-metal eval --manifest m.jsonl --out r.jsonl [--verbatim]
+      --language selects any Cohere 2.0 language (default en; supports auto, ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh).
+  cohere-metal eval --manifest m.jsonl --out r.jsonl [--verbatim] [--language CODE]
       Transcribes every clip in a manifest ({"id", "wav"} per line) and writes {"id", "hyp", "proc_s"} per line,
       plus r.jsonl.meta.json. Used by bench/librispeech.sh.
   cohere-metal bench <audio> [n]       times n runs of one file (default 20)
@@ -71,6 +72,7 @@ func fail(_ message: String) -> Never {
 
 let args = Array(CommandLine.arguments.dropFirst())
 let mode: Engine.Mode = args.contains("--verbatim") ? .verbatim : .clean
+let language = option("--language", in: args) ?? "en"
 // COHERE_METAL_INT4: decoder roles kept at 4 bits ("all", the default; "none" for an all-int8 decoder; or a comma list
 // of Engine.Role names). The encoder always runs in fp16.
 let int4: Set<Engine.Role> = {
@@ -82,12 +84,18 @@ let int4: Set<Engine.Role> = {
 do {
     switch args.first {
     case "transcribe":
-        let files = args.dropFirst().filter { !$0.hasPrefix("--") }
+        var files: [String] = []
+        var skipNext = false
+        for arg in args.dropFirst() {
+            if skipNext { skipNext = false; continue }
+            if arg == "--language" { skipNext = true; continue }
+            if !arg.hasPrefix("--") { files.append(arg) }
+        }
         if files.isEmpty { fail(usage) }
         let engine = try Engine(int4: int4)
         for path in files {
             let audio = try readAudio(path)
-            let (text, t) = try engine.transcribe(audio, mode: mode)
+            let (text, t) = try engine.transcribe(audio, mode: mode, language: language)
             print(files.count > 1 ? "\(path): \(text)" : text)
             if args.contains("--timing") {
                 fail0(String(format: "  %.1f s of audio in %.1f ms (encoder GPU %.1f, decoder %.1f; %d tokens)",
@@ -133,7 +141,7 @@ do {
             do {
                 let audio = try readAudio(clip["wav"] as? String ?? "")
                 let start = DispatchTime.now().uptimeNanoseconds
-                let (text, _) = try engine.transcribe(audio, mode: mode)
+                let (text, _) = try engine.transcribe(audio, mode: mode, language: language)
                 let s = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9
                 row["hyp"] = text
                 row["proc_s"] = s

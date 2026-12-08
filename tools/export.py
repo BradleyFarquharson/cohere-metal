@@ -148,6 +148,11 @@ def main() -> None:
     for mode in ("verbatim", "clean"):
         ids = processor.apply_transcription_request(np.zeros(16000, np.float32), language="en", transcript_mode=mode)
         prompts[mode] = ids["decoder_input_ids"][0].tolist()
+    languages = {
+        lang: tok.convert_tokens_to_ids(f"<|{lang}|>")
+        for lang in ("ar", "auto", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh")
+        if tok.convert_tokens_to_ids(f"<|{lang}|>") is not None
+    }
     config = {
         "model": MODEL_ID,
         "revision": Path(model.config._name_or_path).name,
@@ -165,6 +170,7 @@ def main() -> None:
         "eos": model.config.eos_token_id,
         "max_length": model.generation_config.max_length,
         "prompts": prompts,
+        "languages": languages,
     }
     (args.out / "index.json").write_text(json.dumps({"config": config, "tensors": index}, indent=1))
 

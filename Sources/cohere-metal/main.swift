@@ -5,10 +5,11 @@ import Foundation
 let usage = """
 cohere-metal: Cohere Transcribe 2.0 Nano on the Mac's GPU.
 
-  cohere-metal transcribe [--verbatim] [--timing] <audio>...
+  cohere-metal transcribe [--language <code>|auto] [--verbatim] [--timing] <audio>...
       Prints the transcript of each file (any format macOS can read: wav, m4a, mp3, flac, ...).
+      --language selects any of the 14 Cohere languages (ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh) or auto (default: en).
       --verbatim keeps fillers and false starts; the default is clean text.
-  cohere-metal eval --manifest m.jsonl --out r.jsonl [--verbatim]
+  cohere-metal eval --manifest m.jsonl --out r.jsonl [--language <code>|auto] [--verbatim]
       Transcribes every clip in a manifest ({"id", "wav"} per line) and writes {"id", "hyp", "proc_s"} per line,
       plus r.jsonl.meta.json. Used by bench/librispeech.sh.
   cohere-metal bench <audio> [n]       times n runs of one file (default 20)
@@ -71,6 +72,7 @@ func fail(_ message: String) -> Never {
 
 let args = Array(CommandLine.arguments.dropFirst())
 let mode: Engine.Mode = args.contains("--verbatim") ? .verbatim : .clean
+let language: String = (option("--language", in: args) ?? option("-l", in: args) ?? "en").lowercased()
 // COHERE_METAL_INT4: decoder roles kept at 4 bits ("all", the default; "none" for an all-int8 decoder; or a comma list
 // of Engine.Role names). The encoder always runs in fp16.
 let int4: Set<Engine.Role> = {
@@ -82,12 +84,22 @@ let int4: Set<Engine.Role> = {
 do {
     switch args.first {
     case "transcribe":
-        let files = args.dropFirst().filter { !$0.hasPrefix("--") }
+        var files: [String] = []
+        var idx = 1
+        while idx < args.count {
+            let a = args[idx]
+            if a == "--language" || a == "-l" {
+                idx += 2
+                continue
+            }
+            if !a.hasPrefix("-") { files.append(a) }
+            idx += 1
+        }
         if files.isEmpty { fail(usage) }
         let engine = try Engine(int4: int4)
         for path in files {
             let audio = try readAudio(path)
-            let (text, t) = try engine.transcribe(audio, mode: mode)
+            let (text, t) = try engine.transcribe(audio, mode: mode, language: language)
             print(files.count > 1 ? "\(path): \(text)" : text)
             if args.contains("--timing") {
                 fail0(String(format: "  %.1f s of audio in %.1f ms (encoder GPU %.1f, decoder %.1f; %d tokens)",
@@ -122,18 +134,20 @@ do {
         let clips = try String(contentsOfFile: manifest, encoding: .utf8).split(separator: "\n").compactMap {
             try JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]
         }
-        if let first = clips.first, let wav = first["wav"] as? String { _ = try? engine.transcribe(try readAudio(wav), mode: mode) }  // warm-up
+        if let first = clips.first, let wav = first["wav"] as? String { _ = try? engine.transcribe(try readAudio(wav), mode: mode, language: language) }  // warm-up
         FileManager.default.createFile(atPath: outPath, contents: nil)
         let out = try FileHandle(forWritingTo: URL(fileURLWithPath: outPath))
         var failed = 0
         var audioS = 0.0, procS = 0.0
         for (n, clip) in clips.enumerated() {
             let id = clip["id"] as? String ?? ""
-            var row: [String: Any] = ["id": id]
+            let clipLang = (option("--language", in: args) != nil || option("-l", in: args) != nil)
+                ? language : ((clip["lang"] as? String)?.lowercased() ?? language)
+            var row: [String: Any] = ["id": id, "lang": clipLang]
             do {
                 let audio = try readAudio(clip["wav"] as? String ?? "")
                 let start = DispatchTime.now().uptimeNanoseconds
-                let (text, _) = try engine.transcribe(audio, mode: mode)
+                let (text, _) = try engine.transcribe(audio, mode: mode, language: clipLang)
                 let s = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9
                 row["hyp"] = text
                 row["proc_s"] = s
@@ -150,7 +164,7 @@ do {
         }
         try out.close()
         let meta: [String: Any] = [
-            "engine": "cohere-metal", "model": engine.model.config.model, "mode": mode.rawValue,
+            "engine": "cohere-metal", "model": engine.model.config.model, "mode": mode.rawValue, "language": language,
             "int4": int4.count == Engine.Role.allCases.count ? "all" : int4.map(\.rawValue).sorted().joined(separator: ","),
             "load_s": loadS, "clips": clips.count, "failed": failed, "audio_s": audioS, "proc_s": procS,
             "chip": chipName(), "macos": ProcessInfo.processInfo.operatingSystemVersionString,

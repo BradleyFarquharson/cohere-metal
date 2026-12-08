@@ -25,7 +25,7 @@ public enum GemmProbe {
         var params = (Int32(M), Int32(N), Int32(K), Float(1))
         let xr = xh.map { Float($0) }, wr = wh.map { Float($0) }
         var ref = [Float](repeating: 0, count: M * N)
-        if epi == 5 {
+        if !paired {
             cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, Int32(M), Int32(N), Int32(K), 1, xr, Int32(K), wr, Int32(K), 0,
                         &ref, Int32(N))
         }
@@ -43,15 +43,29 @@ public enum GemmProbe {
                 enc.dispatchThreadgroups(MTLSize(width: (N + tn - 1) / tn, height: (M + tm - 1) / tm, depth: 1),
                                          threadsPerThreadgroup: MTLSize(width: 32 * g, height: 1, depth: 1))
             }
-            if epi == 5 {
+            if !paired {
+                // Checked with the residual epilogue (out += y) into zeros: a tile whose output elements are held by more
+                // than one simdgroup adds them twice, which a plain store (written twice with the same value) hides.
+                let check = try gpu.pipeline("gemm_\(tm)x\(tn)_\(g)", ints: [0: 4], bools: [1: false])
+                memset(by.contents(), 0, M * N * 4)
                 let cb = gpu.queue.makeCommandBuffer()!
                 let e = cb.makeComputeCommandEncoder()!
-                encode(e, pool[0])
+                e.setComputePipelineState(check)
+                e.setBuffer(bx, offset: 0, index: 0)
+                e.setBuffer(pool[0], offset: 0, index: 1)
+                e.setBuffer(bb, offset: 0, index: 2)
+                e.setBuffer(by, offset: 0, index: 3)
+                e.setBytes(&params, length: 16, index: 4)
+                e.dispatchThreadgroups(MTLSize(width: (N + tn - 1) / tn, height: (M + tm - 1) / tm, depth: 1),
+                                       threadsPerThreadgroup: MTLSize(width: 32 * g, height: 1, depth: 1))
                 e.endEncoding(); cb.commit(); cb.waitUntilCompleted()
                 let got = UnsafeBufferPointer(start: by.contents().assumingMemoryBound(to: Float.self), count: M * N)
                 var maxErr: Float = 0
                 for i in 0..<(M * N) { maxErr = max(maxErr, abs(got[i] - ref[i])) }
-                if maxErr > 0.05 { line += " [\(tm)x\(tn)/\(g) WRONG \(maxErr)]" }
+                if maxErr > 0.05 {
+                    line += " [\(tm)x\(tn)/\(g) WRONG \(maxErr)]"
+                    continue
+                }
             }
             var best = Double.infinity
             for _ in 0..<3 {

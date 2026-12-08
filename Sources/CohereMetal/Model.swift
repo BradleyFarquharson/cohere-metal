@@ -40,8 +40,6 @@ public final class Model {
     public let config: Config
     let buffer: MTLBuffer
     let entries: [String: Entry]
-    private let mapping: UnsafeMutableRawPointer
-    private let mappedLength: Int
     public let folder: URL
 
     public static var defaultFolder: URL {
@@ -64,20 +62,21 @@ public final class Model {
         guard fd >= 0 else { throw EngineError.missingModel(weightsURL.path) }
         defer { close(fd) }
         var info = stat()
-        fstat(fd, &info)
+        guard fstat(fd, &info) == 0 else { throw EngineError.badModel("cannot stat weights.bin") }
         let length = Int(info.st_size)
         guard length % Int(getpagesize()) == 0 else { throw EngineError.badModel("weights.bin is not page-aligned in size") }
         guard let pointer = mmap(nil, length, PROT_READ, MAP_PRIVATE, fd, 0), pointer != MAP_FAILED else {
             throw EngineError.badModel("mmap failed")
         }
-        mapping = pointer
-        mappedLength = length
-        guard let buffer = device.makeBuffer(bytesNoCopy: pointer, length: length, options: .storageModeShared, deallocator: nil)
-        else { throw EngineError.badModel("could not wrap weights in a GPU buffer") }
+        // The buffer owns the mapping: it is unmapped when Metal releases the buffer, not before.
+        guard let buffer = device.makeBuffer(bytesNoCopy: pointer, length: length, options: .storageModeShared,
+                                             deallocator: { pointer, length in munmap(pointer, length) })
+        else {
+            munmap(pointer, length)
+            throw EngineError.badModel("could not wrap weights in a GPU buffer")
+        }
         self.buffer = buffer
     }
-
-    deinit { munmap(mapping, mappedLength) }
 
     /// Byte offset of a tensor inside `buffer`.
     func offset(_ name: String) -> Int {

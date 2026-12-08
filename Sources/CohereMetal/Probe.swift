@@ -5,9 +5,13 @@ import Metal
 /// Checks the sequence matrix multiply against the CPU for each tile, and times it with weights streamed from memory
 /// (a pool of copies larger than the GPU's caches, as in a real encoder pass). Development only.
 public enum GemmProbe {
-    public static let tiles = [(64, 32, 4), (32, 32, 4), (32, 64, 4), (64, 64, 4), (128, 64, 4), (16, 32, 4), (32, 16, 4), (16, 64, 4),
+    public static let tiles = [(8, 32, 1), (8, 32, 2), (8, 64, 2), (8, 64, 4), (8, 128, 4),
+                               (16, 32, 1), (16, 64, 2), (32, 32, 1), (32, 64, 2), (16, 128, 4),
+                               (64, 32, 4), (32, 32, 4), (32, 64, 4), (64, 64, 4), (128, 64, 4), (16, 32, 4), (32, 16, 4), (16, 64, 4),
                                (32, 32, 2), (64, 32, 2), (16, 32, 2), (32, 128, 4), (64, 128, 4), (128, 32, 4), (64, 64, 8),
                                (128, 64, 8), (128, 128, 8)]
+
+    public static let splitKTiles = [(8, 32, 2), (8, 64, 2), (16, 32, 1), (16, 32, 2), (16, 64, 2), (16, 64, 4), (32, 32, 2)]
 
     public static func run(gpu: GPU, M: Int, N: Int, K: Int, epi: Int32 = 5, iterations: Int = 48) throws {
         let paired = epi == 1 || epi == 2
@@ -25,9 +29,21 @@ public enum GemmProbe {
         var params = (Int32(M), Int32(N), Int32(K), Float(1))
         let xr = xh.map { Float($0) }, wr = wh.map { Float($0) }
         var ref = [Float](repeating: 0, count: M * N)
-        if epi == 5 {
-            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, Int32(M), Int32(N), Int32(K), 1, xr, Int32(K), wr, Int32(K), 0,
-                        &ref, Int32(N))
+        var ref2 = [Float](repeating: 0, count: paired ? M * N : 0)
+        if epi == 5 || paired {
+            var wt = [Float](repeating: 0, count: K * N)
+            vDSP_mtrans(wr, 1, &wt, 1, vDSP_Length(K), vDSP_Length(N))
+            vDSP_mmul(xr, 1, wt, 1, &ref, 1, vDSP_Length(M), vDSP_Length(N), vDSP_Length(K))
+            if paired {
+                wr.withUnsafeBufferPointer { buf in
+                    vDSP_mtrans(buf.baseAddress! + N * K, 1, &wt, 1, vDSP_Length(K), vDSP_Length(N))
+                }
+                vDSP_mmul(xr, 1, wt, 1, &ref2, 1, vDSP_Length(M), vDSP_Length(N), vDSP_Length(K))
+                for i in 0..<(M * N) {
+                    let a = ref[i], b = ref2[i]
+                    ref[i] = epi == 1 ? (a / (1 + exp(-a))) * b : a * (1 / (1 + exp(-b)))
+                }
+            }
         }
         var line = String(format: "M=%4d N=%4d K=%4d %@:", M, N, K, paired ? "paired" : "")
         var results: [(String, Double)] = []
@@ -43,15 +59,20 @@ public enum GemmProbe {
                 enc.dispatchThreadgroups(MTLSize(width: (N + tn - 1) / tn, height: (M + tm - 1) / tm, depth: 1),
                                          threadsPerThreadgroup: MTLSize(width: 32 * g, height: 1, depth: 1))
             }
-            if epi == 5 {
+            if epi == 5 || paired {
                 let cb = gpu.queue.makeCommandBuffer()!
                 let e = cb.makeComputeCommandEncoder()!
                 encode(e, pool[0])
                 e.endEncoding(); cb.commit(); cb.waitUntilCompleted()
-                let got = UnsafeBufferPointer(start: by.contents().assumingMemoryBound(to: Float.self), count: M * N)
                 var maxErr: Float = 0
-                for i in 0..<(M * N) { maxErr = max(maxErr, abs(got[i] - ref[i])) }
-                if maxErr > 0.05 { line += " [\(tm)x\(tn)/\(g) WRONG \(maxErr)]" }
+                if epi == 5 {
+                    let got = UnsafeBufferPointer(start: by.contents().assumingMemoryBound(to: Float.self), count: M * N)
+                    for i in 0..<(M * N) { maxErr = max(maxErr, abs(got[i] - ref[i])) }
+                } else {
+                    let got = UnsafeBufferPointer(start: by.contents().assumingMemoryBound(to: Float16.self), count: M * N)
+                    for i in 0..<(M * N) { maxErr = max(maxErr, abs(Float(got[i]) - ref[i])) }
+                }
+                if maxErr > 0.05 { line += " [\(tm)x\(tn)/\(g) err \(String(format: "%.3f", maxErr))]" }
             }
             var best = Double.infinity
             for _ in 0..<3 {
@@ -64,8 +85,53 @@ public enum GemmProbe {
             results.append(("\(tm)x\(tn)/\(g)", best * 1e6))
         }
         results.sort { $0.1 < $1.1 }
-        for (name, us) in results.prefix(4) { line += String(format: " %@ %.1f", name, us) }
-        line += String(format: "  (64x32/4: %.1f µs)", results.first { $0.0 == "64x32/4" }!.1)
+        for (name, us) in results.prefix(5) { line += String(format: " %@ %.1f", name, us) }
+
+        if K >= 768 && (epi == 0 || epi == 1 || epi == 2 || epi == 4 || epi == 5) {
+            let bPart = gpu.buffer(bytes: 4 * M * rows * 4)
+            for sk in [2, 4] {
+                var skBest = Double.infinity, skName = ""
+                let pRed = try gpu.pipeline("gemm_splitk\(sk)_reduce", ints: [0: epi], bools: [1: false])
+                for (tm, tn, g) in splitKTiles {
+                    if sk == 4 && tm == 32 { continue }
+                    guard let pSplit = try? gpu.pipeline("gemm_splitk\(sk)_\(tm)x\(tn)_\(g)", ints: [0: epi], bools: [1: false]) else { continue }
+                    func encodeSK(_ enc: MTLComputeCommandEncoder, _ wb: MTLBuffer) {
+                        enc.setComputePipelineState(pSplit)
+                        enc.setBuffer(bx, offset: 0, index: 0); enc.setBuffer(wb, offset: 0, index: 1)
+                        enc.setBuffer(bPart, offset: 0, index: 2); enc.setBytes(&params, length: 16, index: 3)
+                        enc.dispatchThreadgroups(MTLSize(width: (N + tn - 1) / tn, height: (M + tm - 1) / tm, depth: sk),
+                                                 threadsPerThreadgroup: MTLSize(width: 32 * g, height: 1, depth: 1))
+                        enc.setComputePipelineState(pRed)
+                        enc.setBuffer(bPart, offset: 0, index: 0); enc.setBuffer(bb, offset: 0, index: 1)
+                        enc.setBuffer(by, offset: 0, index: 2); enc.setBytes(&params, length: 16, index: 3)
+                        enc.dispatchThreads(MTLSize(width: N / 4, height: M, depth: 1),
+                                            threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+                    }
+                    if epi == 5 || paired {
+                        let cb = gpu.queue.makeCommandBuffer()!; let e = cb.makeComputeCommandEncoder()!
+                        encodeSK(e, pool[0]); e.endEncoding(); cb.commit(); cb.waitUntilCompleted()
+                        var maxErr: Float = 0
+                        if epi == 5 {
+                            let got = UnsafeBufferPointer(start: by.contents().assumingMemoryBound(to: Float.self), count: M * N)
+                            for i in 0..<(M * N) { maxErr = max(maxErr, abs(got[i] - ref[i])) }
+                        } else {
+                            let got = UnsafeBufferPointer(start: by.contents().assumingMemoryBound(to: Float16.self), count: M * N)
+                            for i in 0..<(M * N) { maxErr = max(maxErr, abs(Float(got[i]) - ref[i])) }
+                        }
+                        if maxErr > 0.05 { line += " [sk\(sk)_\(tm)x\(tn)/\(g) err \(String(format: "%.3f", maxErr))]" }
+                    }
+                    var bestSK = Double.infinity
+                    for _ in 0..<3 {
+                        let cb = gpu.queue.makeCommandBuffer()!; let e = cb.makeComputeCommandEncoder()!
+                        for i in 0..<iterations { encodeSK(e, pool[i % copies]) }
+                        e.endEncoding(); cb.commit(); cb.waitUntilCompleted()
+                        bestSK = min(bestSK, (cb.gpuEndTime - cb.gpuStartTime) / Double(iterations))
+                    }
+                    if bestSK < skBest { skBest = bestSK; skName = "\(tm)x\(tn)/\(g)" }
+                }
+                line += String(format: "  [sk%d %@: %.1f µs]", sk, skName, skBest * 1e6)
+            }
+        }
         print(line)
     }
 }
@@ -82,12 +148,12 @@ public enum GemvProbe {
         for r in [1, 2, 4, 8] {
             for threads in [64, 128, 256] {
                 let pipe = try gpu.pipeline("gemv_q8_r\(r)", ints: [0: paired ? 1 : 0], bools: [2: false, 4: false])
-                var params = (Int32(N), Int32(K), Float(1), Float(0))
+                var params = (Int32(N), Int32(K), Int32(1), Float(1), Float(0))
                 let perGroup = threads / 32 * r
                 func encode(_ e: MTLComputeCommandEncoder) {
                     e.setComputePipelineState(pipe)
                     e.setBuffer(bw, offset: 0, index: 0); e.setBuffer(bx, offset: 0, index: 1); e.setBuffer(bs, offset: 0, index: 2)
-                    e.setBuffer(by, offset: 0, index: 3); e.setBytes(&params, length: 16, index: 4); e.setBuffer(st, offset: 0, index: 5)
+                    e.setBuffer(by, offset: 0, index: 3); e.setBytes(&params, length: 20, index: 4); e.setBuffer(st, offset: 0, index: 5)
                     e.setBuffer(bs, offset: 0, index: 6)
                     e.dispatchThreadgroups(MTLSize(width: (N + perGroup - 1) / perGroup, height: 1, depth: 1),
                                            threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))

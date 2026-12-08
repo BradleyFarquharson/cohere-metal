@@ -30,6 +30,7 @@ func readAudio(_ path: String) throws -> [Float] {
     var samples: [Float] = []
     samples.reserveCapacity(Int(Double(file.length) * 16000 / file.processingFormat.sampleRate) + 16)
     var finished = false
+    var readError: Error?
     while true {
         let out = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: inCapacity)!
         var error: NSError?
@@ -38,12 +39,16 @@ func readAudio(_ path: String) throws -> [Float] {
             do {
                 try file.read(into: input, frameCount: inCapacity)
             } catch {
+                // AVAudioFile reports the end of the file by throwing; anything else is a real read or decode failure.
+                let e = error as NSError
+                if e.domain != NSOSStatusErrorDomain || e.code != Int(kAudioFileEndOfFileError) { readError = error }
                 finished = true; outStatus.pointee = .endOfStream; return nil
             }
             if input.frameLength == 0 { finished = true; outStatus.pointee = .endOfStream; return nil }
             outStatus.pointee = .haveData
             return input
         }
+        if let readError { throw readError }
         if let error { throw error }
         if out.frameLength > 0 { samples.append(contentsOf: UnsafeBufferPointer(start: out.floatChannelData![0], count: Int(out.frameLength))) }
         if status == .endOfStream || status == .error { break }

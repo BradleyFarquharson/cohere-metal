@@ -1,0 +1,16 @@
+{
+  "audio_s": 19452.48062500003,
+  "chip": "Apple M5 Pro",
+  "clips": 2620,
+  "device": "mps",
+  "dtype": "torch.bfloat16",
+  "engine": "transformers",
+  "failed": 0,
+  "load_s": 2.3519966669846326,
+  "macos": "27.2.1",
+  "mode": "verbatim",
+  "model": "CohereLabs/cohere-transcribe-2.0-nano",
+  "proc_s": 291.159441335476,
+  "torch": "2.15.0",
+  "transformers": "5.27.0.dev0"
+}

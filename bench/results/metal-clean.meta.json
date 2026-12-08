@@ -1,0 +1,14 @@
+{
+  "audio_s" : 19452.480625000029,
+  "chip" : "Apple M5 Pro",
+  "clips" : 2620,
+  "engine" : "cohere-metal",
+  "failed" : 0,
+  "int4" : "all",
+  "load_s" : 0.1674950122833252,
+  "macos" : "Version 27.2.1 (Build 26B131)",
+  "mode" : "clean",
+  "model" : "CohereLabs\/cohere-transcribe-2.0-nano",
+  "proc_s" : 48.706232253000017,
+  "timing" : "wall clock around Engine.transcribe on 16 kHz samples in memory (features + GPU + detokenize)"
+}

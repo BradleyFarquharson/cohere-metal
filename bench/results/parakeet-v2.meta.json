@@ -1,0 +1,13 @@
+{
+  "clips" : 2620,
+  "compute_units" : "preprocessor CPU; encoder, decoder, joint CPU+ANE (FluidAudio defaults)",
+  "engine" : "fluidaudio-parakeet",
+  "failed" : 0,
+  "fluidaudio_version" : "0.17.7",
+  "glossary" : "none given",
+  "load_s" : 13.651819,
+  "model" : "FluidInference/parakeet-tdt-0.6b-v2-coreml",
+  "transcription" : "batch: whole utterance from samples in memory",
+  "variant" : "v2",
+  "warmup_s" : 0.179878
+}

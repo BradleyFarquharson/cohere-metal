@@ -59,7 +59,7 @@ public final class Engine {
     let x, xn, h, qkv, ah, g, g2, enc: MTLBuffer
     let encCosSin, decCosSin: MTLBuffer
     // decoder buffers
-    let crossKV, crossKNW, xd, dqkv, dah, dq, dh, logits, cacheK, cacheV, tokens, state, indirectArgs: MTLBuffer
+    let crossKV, crossKNW, crossML, xd, dqkv, dah, dq, dh, logits, cacheK, cacheV, tokens, state, indirectArgs: MTLBuffer
     /// Decoder rows fed per step at most (Kernels.metal MAX_ROWS): the first step feeds the whole prompt.
     static let maxRows = 8
     // The decoder's matrices re-packed at load (see quantizeDecoder), when the bundle stores fp16 decoder weights.
@@ -67,6 +67,7 @@ public final class Engine {
     /// The decoder roles that run at 4 bits; the rest run as int8. For a bundle that stores its decoder matrices already
     /// quantized this is what the bundle holds, whatever `int4` asked for at init.
     public private(set) var int4Roles: Set<Role> = []
+    private var allowCrossOSplit = true
     /// How the bundle stores the encoder blocks' matrices: "fp16", "int8", or "mixed" when it holds both.
     public var encoderWeights: String {
         let matrices = ["ff1.gu.w", "ff1.down.w", "attn.qkv.w", "attn.o.w", "conv.pw1.w", "conv.pw2.w", "ff2.gu.w", "ff2.down.w"]
@@ -170,6 +171,7 @@ public final class Engine {
                    model.buffer.contents().advanced(by: model.offset("dec.\(i).cross.kn")), cfg.decoder.head_dim * 4)
         }
         crossKNW = cknW
+        crossML = bp(cfg.decoder.heads * 4 * 8)
         let R = Engine.maxRows
         xd = bp(R * DD * 4)
         dqkv = bp(R * (cfg.decoder.heads + 2 * cfg.decoder.kv_heads) * cfg.decoder.head_dim * 2)
@@ -238,8 +240,8 @@ public final class Engine {
         let layers: [Layer]
         let head: Mat
         let embed, finalNorm: Int
-        let prep, selfAttn, selfAttnOne, crossAttn, next, embedRow: MTLComputePipelineState
-        let selfAttnThreads, crossAttnThreads, selfAttnOneThreads, selfAttnOneGroups: Int
+        let prep, selfAttn, selfAttnOne, crossAttn, crossAttnSplit4, crossOReduce4, next, embedRow: MTLComputePipelineState
+        let selfAttnThreads, crossAttnThreads, crossAttnSplitThreads, selfAttnOneThreads, selfAttnOneGroups: Int
     }
 
     /// Prepares the decoder's matrices: pre-quantized tensors in weights.bin (`q4` or `i8`) are bound zero-copy from
@@ -313,6 +315,7 @@ public final class Engine {
 
         // Model.check makes every layer store a role's matrix the same way, so a role is 4-bit in all layers or in none.
         int4Roles = Set(jobs.filter { loc[$0.name]!.four }.map(\.role))
+        allowCrossOSplit = rowChoice[.crossO] == nil
 
         func mat(_ name: String, _ role: Role) throws -> Mat {
             let (epi, norm): (Epi, Bool) = switch role {
@@ -359,8 +362,10 @@ public final class Engine {
             head: try mat(headName, .head), embed: model.offset("dec.embed"), finalNorm: model.offset("dec.norm"),
             prep: try gpu.pipeline("dec_prep"), selfAttn: try gpu.pipeline("dec_self_attn"),
             selfAttnOne: try gpu.pipeline("dec_self_attn_one"), crossAttn: try gpu.pipeline("dec_cross_attn"),
+            crossAttnSplit4: try gpu.pipeline("dec_cross_attn_split4"),
+            crossOReduce4: try gpu.pipeline("gemv_q4_reduce4", bools: [2: true]),
             next: try gpu.pipeline("dec_next"), embedRow: try gpu.pipeline("dec_embed"),
-            selfAttnThreads: 128, crossAttnThreads: 256,
+            selfAttnThreads: 128, crossAttnThreads: 256, crossAttnSplitThreads: 128,
             selfAttnOneThreads: 256, selfAttnOneGroups: dc.heads)
     }
 
@@ -753,7 +758,8 @@ public final class Engine {
         // Decoder steps (the first feeds the whole prompt, each later one a token), pipelined in 8-step chunks so the
         // GPU stays fed with zero bubbles while reducing CB overhead and checking unified-memory `st[1]` between chunks.
         let maxSteps = min(maxLen - prompt.count, Engine.tokenCap(encoderFrames: T3))
-        initIndirectArgs(idle: false)
+        let crossSplits = activeCrossSplits(for: T3)
+        initIndirectArgs(idle: false, crossSplits: crossSplits)
         var encodedSteps = 0
         var inflight: [MTLCommandBuffer] = [cb]
         while encodedSteps < maxSteps && st[1] == 0 {
@@ -762,7 +768,7 @@ public final class Engine {
             let n = min(8, maxSteps - encodedSteps)
             let cbStep = gpu.queue.makeCommandBuffer()!
             let stepPass = Pass(cbStep, profiler: profiler)
-            encodeSteps(stepPass, count: n, S: T3, firstRows: encodedSteps == 0 ? prompt.count : 1)
+            encodeSteps(stepPass, count: n, S: T3, firstRows: encodedSteps == 0 ? prompt.count : 1, crossSplits: crossSplits)
             stepPass.end()
             cbStep.commit()
             inflight.append(cbStep)
@@ -1354,18 +1360,27 @@ public final class Engine {
 
     /// GPU milliseconds per decoder step, for tuning: `idle` steps return at once (what a step costs in launches alone);
     /// otherwise full steps over S cross-attention keys (the end token is disabled so every step runs).
-    func initIndirectArgs(idle: Bool) {
+    private func activeCrossSplits(for S: Int) -> Int {
+        // Use 4-way Split-K cross-attention fused into cross.o on long clips (S >= 256, >= ~20.5 s)
+        // when cross.o is 4-bit and the caller didn't set a custom `rows[.crossO]` override.
+        guard allowCrossOSplit, cfg.decoder.dim == 1024, cfg.decoder.heads == 8, int4Roles.contains(.crossO) else { return 0 }
+        return S >= 256 ? 4 : 0
+    }
+
+    func initIndirectArgs(idle: Bool, crossSplits: Int = 0) {
         let dc = cfg.decoder, DD = dc.dim
         let qkvN = (dc.heads + 2 * dc.kv_heads) * dc.head_dim
         let l0 = dec.layers[0]
         func grid(_ N: Int, _ pg: Int) -> UInt32 { UInt32((N + pg - 1) / pg) }
+        let crossGroups = crossSplits > 0 ? UInt32(dc.heads * crossSplits) : UInt32(dc.heads)
+        let crossOGroups = crossSplits > 0 ? grid(DD, 8) : grid(DD, l0.crossO.perGroup)
         let widths: [UInt32] = [
             grid(qkvN, l0.qkv.perGroup),
             UInt32(dec.selfAttnOneGroups),
             grid(DD, l0.selfO.perGroup),
             grid(DD, l0.crossQ.perGroup),
-            UInt32(dc.heads),
-            grid(DD, l0.crossO.perGroup),
+            crossGroups,
+            crossOGroups,
             grid(dc.ffn, l0.gateUp.perGroup),
             grid(DD, l0.down.perGroup),
             grid(dc.vocab, dec.head.perGroup),
@@ -1384,10 +1399,11 @@ public final class Engine {
         for i in 0..<maxLen { tok[i] = Int32(100 + i) }
         let st = state.contents().assumingMemoryBound(to: Int32.self)
         st[0] = 0; st[1] = idle ? 1 : 0; st[2] = 1; st[3] = Int32(maxLen); st[4] = -1
-        initIndirectArgs(idle: idle)
+        let crossSplits = activeCrossSplits(for: S)
+        initIndirectArgs(idle: idle, crossSplits: crossSplits)
         let cb = gpu.queue.makeCommandBuffer()!
         let pass = Pass(cb)
-        encodeSteps(pass, count: steps, S: S, firstRows: 1)
+        encodeSteps(pass, count: steps, S: S, firstRows: 1, crossSplits: crossSplits)
         pass.end()
         cb.commit()
         cb.waitUntilCompleted()
@@ -1409,7 +1425,7 @@ public final class Engine {
 
     /// `count` decoder steps, the first feeding `firstRows` tokens (the prompt) and the rest one each. Every kernel reads
     /// the position from `state`, so the CPU needs to know nothing about where decoding has got to.
-    private func encodeSteps(_ pass: Pass, count: Int, S: Int, firstRows: Int) {
+    private func encodeSteps(_ pass: Pass, count: Int, S: Int, firstRows: Int, crossSplits: Int = 0) {
         let dc = cfg.decoder, DD = dc.dim
         let qkvN = (dc.heads + 2 * dc.kv_heads) * dc.head_dim
         var sBytes = Int32(S), eps = Float(dc.eps), maxT3Bytes = Int32(maxT3)
@@ -1418,6 +1434,8 @@ public final class Engine {
         let selfAttnSize = MTLSize(width: dec.selfAttnThreads, height: 1, depth: 1)
         let selfAttnOneSize = MTLSize(width: dec.selfAttnOneThreads, height: 1, depth: 1)
         let crossAttnSize = MTLSize(width: dec.crossAttnThreads, height: 1, depth: 1)
+        let crossAttnSplitSize = MTLSize(width: dec.crossAttnSplitThreads, height: 1, depth: 1)
+        let crossOReduceSize = MTLSize(width: 256, height: 1, depth: 1)
         var bound = BoundState()
         for step in 0..<count {
             let rows = step == 0 ? firstRows : 1
@@ -1465,24 +1483,55 @@ public final class Engine {
                 }
                 gemv(pass, "gemv self.o", l.selfO, x: dah, out: xd, N: DD, K: DD, rows: rows, indirectSlot: 2, bound: &bound)
                 gemv(pass, "gemv cross.q (norm)", l.crossQ, x: xd, out: dq, N: DD, K: DD, rows: rows, norm: l.crossNorm, indirectSlot: 3, bound: &bound)
-                e = pass.begin("dec_cross_attn")
-                if profiler != nil { bound.reset() }
-                e.setComputePipelineState(dec.crossAttn)
-                bound.bind(e, dq, offset: 0, index: 0)
-                bound.bind(e, model.buffer, offset: l.crossQNorm, index: 1)
-                bound.bind(e, crossKV, offset: l.crossKV, index: 2)
-                bound.bind(e, dah, offset: 0, index: 3)
-                bound.bind(e, state, offset: 0, index: 4)
-                bound.bytes(e, &sBytes, length: 4, index: 5)
-                bound.bytes(e, &eps, length: 4, index: 6)
-                bound.bytes(e, &maxT3Bytes, length: 4, index: 7)
-                if rows == 1 {
+                if rows == 1, crossSplits == 4 {
+                    e = pass.begin("dec_cross_attn_split4")
+                    if profiler != nil { bound.reset() }
+                    e.setComputePipelineState(dec.crossAttnSplit4)
+                    bound.bind(e, dq, offset: 0, index: 0)
+                    bound.bind(e, model.buffer, offset: l.crossQNorm, index: 1)
+                    bound.bind(e, crossKV, offset: l.crossKV, index: 2)
+                    bound.bind(e, dah, offset: 0, index: 3)
+                    bound.bind(e, state, offset: 0, index: 4)
+                    bound.bytes(e, &sBytes, length: 4, index: 5)
+                    bound.bytes(e, &eps, length: 4, index: 6)
+                    bound.bytes(e, &maxT3Bytes, length: 4, index: 7)
+                    bound.bind(e, crossML, offset: 0, index: 8)
                     e.dispatchThreadgroups(indirectBuffer: indirectArgs, indirectBufferOffset: 4 * 12,
-                                           threadsPerThreadgroup: crossAttnSize)
+                                           threadsPerThreadgroup: crossAttnSplitSize)
+
+                    e = pass.begin("gemv cross.o (reduce4)")
+                    if profiler != nil { bound.reset() }
+                    e.setComputePipelineState(dec.crossOReduce4)
+                    bound.bind(e, l.crossO.wBuf, offset: l.crossO.q, index: 0)
+                    bound.bind(e, dah, offset: 0, index: 1)
+                    bound.bind(e, l.crossO.wBuf, offset: l.crossO.s, index: 2)
+                    bound.bind(e, xd, offset: 0, index: 3)
+                    var coParams = (Int32(DD), Int32(DD), Int32(1), Float(1), Float(cfg.decoder.eps))
+                    bound.bytes(e, &coParams, length: 20, index: 4)
+                    bound.bind(e, state, offset: 0, index: 5)
+                    bound.bind(e, crossML, offset: 0, index: 6)
+                    e.dispatchThreadgroups(indirectBuffer: indirectArgs, indirectBufferOffset: 5 * 12,
+                                           threadsPerThreadgroup: crossOReduceSize)
                 } else {
-                    e.dispatchThreadgroups(heads, threadsPerThreadgroup: crossAttnSize)
+                    e = pass.begin("dec_cross_attn")
+                    if profiler != nil { bound.reset() }
+                    e.setComputePipelineState(dec.crossAttn)
+                    bound.bind(e, dq, offset: 0, index: 0)
+                    bound.bind(e, model.buffer, offset: l.crossQNorm, index: 1)
+                    bound.bind(e, crossKV, offset: l.crossKV, index: 2)
+                    bound.bind(e, dah, offset: 0, index: 3)
+                    bound.bind(e, state, offset: 0, index: 4)
+                    bound.bytes(e, &sBytes, length: 4, index: 5)
+                    bound.bytes(e, &eps, length: 4, index: 6)
+                    bound.bytes(e, &maxT3Bytes, length: 4, index: 7)
+                    if rows == 1 {
+                        e.dispatchThreadgroups(indirectBuffer: indirectArgs, indirectBufferOffset: 4 * 12,
+                                               threadsPerThreadgroup: crossAttnSize)
+                    } else {
+                        e.dispatchThreadgroups(heads, threadsPerThreadgroup: crossAttnSize)
+                    }
+                    gemv(pass, "gemv cross.o", l.crossO, x: dah, out: xd, N: DD, K: DD, rows: rows, indirectSlot: 5, bound: &bound)
                 }
-                gemv(pass, "gemv cross.o", l.crossO, x: dah, out: xd, N: DD, K: DD, rows: rows, indirectSlot: 5, bound: &bound)
                 gemv(pass, "gemv gate-up (norm)", l.gateUp, x: xd, out: dh, N: dc.ffn, K: DD, rows: rows, norm: l.mlpNorm, indirectSlot: 6, bound: &bound)
                 gemv(pass, "gemv down", l.down, x: dh, out: xd, N: DD, K: dc.ffn, rows: rows, indirectSlot: 7, bound: &bound)
             }
@@ -1541,7 +1590,7 @@ public final class Engine {
         for name in ["rmsnorm_rows", encoderKernels.rope, encoderKernels.attention, encoderKernels.convolution, "sub_conv0", "sub_dw",
                      "mel_frames", "mel_stats", "cross_kv_norm_transpose", "quantize_rows", "quantize_rows_q4",
                      "dec_prep", "dec_self_attn", "dec_self_attn_one",
-                     "dec_cross_attn", "dec_next", "dec_embed"] {
+                     "dec_cross_attn", "dec_cross_attn_split4", "dec_next", "dec_embed"] {
             _ = try gpu.pipeline(name)
         }
     }

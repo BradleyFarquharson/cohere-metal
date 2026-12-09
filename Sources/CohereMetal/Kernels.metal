@@ -1287,6 +1287,8 @@ kernel void mel_stats(device const float *mel [[buffer(0)]],
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float mean = part[0][lane];
+    // Every simdgroup must read the mean before part[] is reused for the variance below.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     float v = 0;
     for (int t = sg; t < T; t += 8) {
         const float d = mel[t * 128 + b] - mean;

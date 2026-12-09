@@ -68,6 +68,15 @@ let (raw, _) = try engine.transcribe(samples, mode: .verbatim)
 
 An `Engine` handles one transcription at a time. Make one when your app starts and keep it.
 
+For Swift Concurrency apps, `CohereTranscriber` wraps `Engine` in an actor with serialized GPU access, automatic keep-warm while speaking, and explicit `unload()` / `load()` memory management:
+
+```swift
+let transcriber = try CohereTranscriber()
+await transcriber.startKeepingWarm()                        // call while the person is speaking
+let result = try await transcriber.transcribe(samples, language: "en")
+await transcriber.stopKeepingWarm()
+```
+
 ## Word timestamps
 
 The model times every word itself, at 10 ms resolution, with two small heads on the encoder: a CTC head that finds each word, and a boundary head that places its start and end. They read the same encoder pass that transcribes, so there's no second model and no second pass.
@@ -75,11 +84,15 @@ The model times every word itself, at 10 ms resolution, with two small heads on 
 ```bash
 .build/release/cohere-metal transcribe --timestamps meeting.m4a   # JSON: {"text", "words": [{"text", "start", "end"}, ...]}
 .build/release/cohere-metal transcribe --srt meeting.m4a          # or --vtt: subtitles from the word times
+.build/release/cohere-metal align meeting.m4a "Known transcript." # forced alignment without running the decoder
 ```
 
 ```swift
 let result = try engine.transcribe(samples, timestamps: true)
 for word in result.words { print(word.text, word.start, word.end) }  // seconds from the start of the audio
+
+// Or force-align an existing transcript directly (encoder + alignment heads only):
+let aligned = try engine.align(samples, text: "Known transcript.", language: "en")
 ```
 
 The times match Cohere's own code (transformers' `align_word_timestamps`), in fp32. On 52 LibriSpeech clips (2,198 words, from 2 s to 107 s, three of them long enough to be split into chunks), the engine's starts and ends differ from transformers' by **0.02 ms on average**: 4,366 of 4,372 land on the very same 10 ms frame, and the other six are one or two frames away. (The comparison pairs the words both transcripts share; 45 of the 52 transcripts are word for word the same, and the rest differ by a word or so, as fp16 and fp32 can.) The engine ports transformers' alignment step by step, and each step gives the Python's answers exactly: the heads' tokenizer on 157,368 words, torchaudio's forced alignment and the boundary placement on 2,000 random cases each, ties included. Words made only of punctuation get no time, as in transformers.
@@ -140,7 +153,7 @@ try engine.waitForNeuralEngine()                  // optional: block until it's 
 ## Limits
 
 - **Languages.** The export builds prompts for all 14 of the model's languages and `auto` (`--language de`, or `language: "de"` in Swift). Accuracy is measured on English only; German, French and Japanese were spot-checked. Word timestamps split words at spaces, so they work for every language but Chinese and Japanese, which transformers times token by token.
-- **Timestamps for its own transcripts only.** The model can also time a transcript you already have (forced alignment); the engine doesn't offer that yet.
+- **Forced alignment length.** `Engine.align` aligns single clips up to 35 s directly (longer recordings should be split first).
 - **No streaming.** It transcribes whole clips. At these speeds you can re-run on the growing clip if you want live text.
 - **Tested on one Mac**, an M5 Pro. Other Apple Silicon chips that run macOS 26 should work, but the kernel tile sizes were tuned on this one.
 

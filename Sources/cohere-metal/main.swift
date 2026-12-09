@@ -11,6 +11,8 @@ cohere-metal: Cohere Transcribe 2.0 Nano on the Mac's GPU.
       --verbatim keeps fillers and false starts; the default is clean text.
       --timestamps prints JSON instead: {"text", "words": [{"text", "start", "end"}, ...]}, times in seconds.
       --srt and --vtt print subtitles made from the word times.
+  cohere-metal align [--language <code>] [--timing] [--srt | --vtt] <audio> <text>
+      Force-aligns an existing transcript to an audio clip (<= 35 s) without running the decoder.
   cohere-metal eval --manifest m.jsonl --out r.jsonl [--language <code>|auto] [--verbatim] [--timestamps]
       Transcribes every clip in a manifest ({"id", "wav"} per line) and writes {"id", "hyp", "proc_s"} per line,
       plus r.jsonl.meta.json. Used by bench/librispeech.sh. --timestamps adds "words": [[text, start, end], ...].
@@ -152,6 +154,42 @@ do {
                              Double(audio.count) / 16000, (t.total + result.alignSeconds) * 1000, t.encoder * 1000,
                              t.decoder * 1000, t.tokens) + (timestamps ? String(format: "; aligning words %.2f ms", result.alignSeconds * 1000) : ""))
             }
+        }
+
+    case "align":
+        var positional: [String] = []
+        var idx = 1
+        while idx < args.count {
+            let a = args[idx]
+            if a == "--language" || a == "-l" {
+                idx += 2
+                continue
+            }
+            if !a.hasPrefix("-") { positional.append(a) }
+            idx += 1
+        }
+        guard positional.count >= 2 else { fail(usage) }
+        let audioPath = positional[0]
+        let transcriptText = positional.dropFirst().joined(separator: " ")
+        let engine = try Engine(int4: int4, encoder: encoderBackend)
+        let audio = try readAudio(audioPath)
+        let aligned = try engine.align(audio, text: transcriptText, language: language)
+        if let subtitles {
+            print(Subtitles.render(aligned.words, format: subtitles), terminator: "")
+        } else {
+            var json: [String: Any] = [
+                "text": transcriptText,
+                "words": aligned.words.map { ["text": $0.text, "start": $0.start, "end": $0.end] },
+            ]
+            if let error = aligned.alignmentError { json["alignment_error"] = error }
+            let data = try JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys])
+            print(String(decoding: data, as: UTF8.self))
+        }
+        if args.contains("--timing") {
+            let t = aligned.timing
+            fail0(String(format: "  %.1f s of audio aligned in %.2f ms (encoder+heads GPU %.2f ms; CPU align %.2f ms)",
+                         Double(audio.count) / 16000, (t.total + aligned.alignSeconds) * 1000,
+                         t.encoder * 1000, aligned.alignSeconds * 1000))
         }
 
     case "bench":

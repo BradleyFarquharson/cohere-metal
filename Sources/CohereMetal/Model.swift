@@ -87,6 +87,7 @@ public final class Model {
         guard fstat(fd, &info) == 0 else { throw EngineError.badModel("cannot stat weights.bin") }
         let length = Int(info.st_size)
         guard length % Int(getpagesize()) == 0 else { throw EngineError.badModel("weights.bin is not page-aligned in size") }
+        try Model.check(config: config, entries: entries, fileLength: length)
         guard let pointer = mmap(nil, length, PROT_READ, MAP_PRIVATE, fd, 0), pointer != MAP_FAILED else {
             throw EngineError.badModel("mmap failed")
         }

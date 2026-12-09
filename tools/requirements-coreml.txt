@@ -1,0 +1,5 @@
+# For tools/export_coreml.py (the optional Neural Engine encoder), on top of requirements.txt. Tested with Python 3.12
+# and Xcode 27.1 (the export compiles the model with xcrun coremlcompiler). coremltools 9.0 prints a warning that it
+# has not been tested with torch 2.15; the export works with it.
+-r requirements.txt
+coremltools==9.0

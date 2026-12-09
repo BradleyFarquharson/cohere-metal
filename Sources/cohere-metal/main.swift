@@ -17,6 +17,8 @@ cohere-metal: Cohere Transcribe 2.0 Nano on the Mac's GPU.
 
 Developer probes: gemmbench, gemvbench, stepbench [cfg...], idlebench <audio> [gap s] [n] (see main.swift).
 The model is read from ~/.cache/cohere-metal/nano, or $COHERE_METAL_DIR (make it with tools/export.py).
+COHERE_METAL_ENCODER=ane runs the encoder on the Neural Engine (make encoder.mlmodelc with tools/export_coreml.py).
+It loads in the background; transcribe uses the GPU encoder until then, and the other commands wait for it.
 """
 
 /// Reads any audio file macOS can decode as 16 kHz mono float samples.
@@ -88,6 +90,26 @@ let int4: Set<Engine.Role> = {
     return Set(v.split(separator: ",").compactMap { Engine.Role(rawValue: String($0)) })
 }()
 
+// COHERE_METAL_ENCODER: "gpu" (the default) or "ane", the encoder through Core ML on the Neural Engine.
+let encoderBackend: Engine.EncoderBackend = {
+    let v = ProcessInfo.processInfo.environment["COHERE_METAL_ENCODER"] ?? "gpu"
+    guard let b = Engine.EncoderBackend(rawValue: v) else { fail("COHERE_METAL_ENCODER must be gpu or ane, not \(v)") }
+    return b
+}()
+
+/// The engine with its Neural Engine encoder (if any) loaded, so timings measure that path. Prints the load times;
+/// `load` is the engine's, `ready` until the Neural Engine encoder has loaded too.
+func loadedEngine() throws -> (engine: Engine, load: Double, ready: Double) {
+    let t0 = Date()
+    let engine = try Engine(int4: int4, encoder: encoderBackend)
+    let load = Date().timeIntervalSince(t0)
+    print(String(format: "model loaded in %.2f s", load))
+    try engine.waitForNeuralEngine()
+    let ready = Date().timeIntervalSince(t0)
+    if encoderBackend == .neuralEngine { print(String(format: "Neural Engine encoder ready after %.2f s", ready)) }
+    return (engine, load, ready)
+}
+
 do {
     switch args.first {
     case "transcribe":
@@ -103,20 +125,20 @@ do {
             idx += 1
         }
         if files.isEmpty { fail(usage) }
-        let engine = try Engine(int4: int4)
+        let engine = try Engine(int4: int4, encoder: encoderBackend)
         for path in files {
             let audio = try readAudio(path)
             let (text, t) = try engine.transcribe(audio, mode: mode, language: language)
             print(files.count > 1 ? "\(path): \(text)" : text)
             if args.contains("--timing") {
-                fail0(String(format: "  %.1f s of audio in %.1f ms (encoder GPU %.1f, decoder %.1f; %d tokens)",
+                fail0(String(format: "  %.1f s of audio in %.1f ms (encoder %.1f, decoder %.1f; %d tokens)",
                              Double(audio.count) / 16000, t.total * 1000, t.encoder * 1000, t.decoder * 1000, t.tokens))
             }
         }
 
     case "bench":
         guard args.count > 1 else { fail(usage) }
-        let engine = try Engine(int4: int4)
+        let engine = try loadedEngine().engine
         let audio = try readAudio(args[1])
         let n = args.count > 2 ? Int(args[2]) ?? 20 : 20
         _ = try engine.transcribe(audio)
@@ -128,16 +150,13 @@ do {
             last = t
         }
         totals.sort()
-        print(String(format: "%.1f s of audio: p50 %.2f ms, min %.2f ms (encoder GPU %.2f, decoder %.2f; %d tokens, %d steps)",
+        print(String(format: "%.1f s of audio: p50 %.2f ms, min %.2f ms (encoder %.2f, decoder %.2f; %d tokens, %d steps)",
                      Double(audio.count) / 16000, totals[n / 2] * 1000, totals[0] * 1000, last.encoder * 1000,
                      last.decoder * 1000, last.tokens, last.steps))
 
     case "eval":
         guard let manifest = option("--manifest", in: args), let outPath = option("--out", in: args) else { fail(usage) }
-        let t0 = Date()
-        let engine = try Engine(int4: int4)
-        let loadS = Date().timeIntervalSince(t0)
-        print(String(format: "model loaded in %.2f s", loadS))
+        let (engine, loadS, readyS) = try loadedEngine()
         let clips = try String(contentsOfFile: manifest, encoding: .utf8).split(separator: "\n").compactMap {
             try JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]
         }
@@ -172,8 +191,9 @@ do {
         try out.close()
         let meta: [String: Any] = [
             "engine": "cohere-metal", "model": engine.model.config.model, "mode": mode.rawValue, "language": language,
+            "encoder": encoderBackend.rawValue,
             "int4": int4.count == Engine.Role.allCases.count ? "all" : int4.map(\.rawValue).sorted().joined(separator: ","),
-            "load_s": loadS, "clips": clips.count, "failed": failed, "audio_s": audioS, "proc_s": procS,
+            "load_s": loadS, "ready_s": readyS, "clips": clips.count, "failed": failed, "audio_s": audioS, "proc_s": procS,
             "chip": chipName(), "macos": ProcessInfo.processInfo.operatingSystemVersionString,
             "timing": "wall clock around Engine.transcribe on 16 kHz samples in memory (features + GPU + detokenize)",
         ]
@@ -182,7 +202,7 @@ do {
 
     case "profile":
         guard args.count > 1 else { fail(usage) }
-        let engine = try Engine(int4: int4)
+        let engine = try loadedEngine().engine
         let audio = try readAudio(args[1])
         _ = try engine.transcribe(audio)
         _ = try engine.transcribe(audio)
@@ -253,7 +273,7 @@ do {
         // so the first run after a pause is slower. COHERE_HEARTBEAT=<ms> transcribes 1 s of silence that often during
         // the gap, which keeps the clocks up (see README, "Latency after idle").
         guard args.count > 1 else { fail(usage) }
-        let engine = try Engine(int4: int4)
+        let engine = try loadedEngine().engine
         let audio = try readAudio(args[1])
         let gap = args.count > 2 ? Double(args[2]) ?? 5 : 5
         let n = args.count > 3 ? Int(args[3]) ?? 6 : 6

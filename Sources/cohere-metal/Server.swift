@@ -6,6 +6,7 @@ import Foundation
 /// Keeps one `Engine` loaded on the GPU so each request skips the model load. Requests are handled one at a time.
 enum HTTPServer {
     static let maxBodyBytes = 64 * 1024 * 1024  // 64 MiB
+    static let requestSeconds = 60.0             // to receive one whole request, headers and body
 
     static func run(engine: Engine, host: String, port: UInt16, defaultLanguage: String, defaultMode: Engine.Mode) throws -> Never {
         signal(SIGPIPE, SIG_IGN)
@@ -63,7 +64,6 @@ enum HTTPServer {
                 continue
             }
             var tv = timeval(tv_sec: 30, tv_usec: 0)
-            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
             setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
             handleConnection(fd: fd, engine: engine, defaultLanguage: defaultLanguage, defaultMode: defaultMode)
             close(fd)
@@ -248,10 +248,17 @@ enum HTTPServer {
         }
     }
 
-    /// The request's audio as samples, or nil after answering 400 when the bytes cannot be decoded as audio.
+    /// Saving an upload to a temporary file failed: the server's problem, not the audio's.
+    private struct StorageError: Error { let underlying: Error }
+
+    /// The request's audio as samples, or nil after answering: 400 when the bytes cannot be decoded as audio, 500 when
+    /// the server could not store them to decode.
     private static func decodedAudio(fd: Int32, _ data: Data, contentType: String, filename: String?, formatHint: String?) -> [Float]? {
         do {
             return try decodeAudioBytes(data, contentType: contentType, filename: filename, formatHint: formatHint)
+        } catch let error as StorageError {
+            sendError(fd: fd, status: 500, message: "could not save the upload to decode it: \(error.underlying.localizedDescription)")
+            return nil
         } catch {
             sendError(fd: fd, status: 400, message: "could not read the audio: \(error.localizedDescription)")
             return nil
@@ -271,12 +278,12 @@ enum HTTPServer {
 
     private static func decodeAudioBytes(_ data: Data, contentType: String, filename: String?, formatHint: String?) throws -> [Float] {
         let ct = contentType.lowercased()
-        if formatHint == "pcm16" || ct.contains("audio/pcm") || ct.contains("audio/l16") || filename?.lowercased().hasSuffix(".pcm") == true {
+        if formatHint == "pcm16" || ct.contains("audio/pcm") || filename?.lowercased().hasSuffix(".pcm") == true {
             return AudioLoader.fromPCM16(data)
         }
         let ext = guessExtension(data: data, contentType: ct, filename: filename, formatHint: formatHint)
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("cohere-metal-\(UUID().uuidString).\(ext)")
-        try data.write(to: tmp)
+        do { try data.write(to: tmp) } catch { throw StorageError(underlying: error) }
         defer { try? FileManager.default.removeItem(at: tmp) }
         return try AudioLoader.load16kMono(url: tmp)
     }
@@ -307,13 +314,29 @@ enum HTTPServer {
         return "wav"
     }
 
+    /// `recv` that waits no later than `deadline`, so a client sending a byte at a time can't hold the server, which
+    /// answers one request at a time. Returns nil once the deadline has passed.
+    private static func receive(_ fd: Int32, _ chunk: inout [UInt8], _ count: Int, before deadline: Date) -> Int? {
+        let left = deadline.timeIntervalSinceNow
+        guard left > 0 else { return nil }
+        let whole = left.rounded(.down)
+        var tv = timeval(tv_sec: Int(whole), tv_usec: max(1, Int32((left - whole) * 1e6)))  // 0 would mean "no limit"
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        let n = recv(fd, &chunk, count, 0)
+        return n <= 0 && deadline.timeIntervalSinceNow <= 0 ? nil : n
+    }
+
     private static func readRequest(fd: Int32) -> Request? {
         var buf = Data()
         let sep = Data("\r\n\r\n".utf8)
         var chunk = [UInt8](repeating: 0, count: 16384)
         var headerEnd: Range<Data.Index>?
+        let deadline = Date(timeIntervalSinceNow: requestSeconds)
         while headerEnd == nil {
-            let n = recv(fd, &chunk, chunk.count, 0)
+            guard let n = receive(fd, &chunk, chunk.count, before: deadline) else {
+                sendError(fd: fd, status: 408, message: "the request took longer than \(Int(requestSeconds)) s to arrive")
+                return nil
+            }
             if n <= 0 {
                 // The client stopped sending before the blank line that ends the headers. Nothing to say to a
                 // connection that sent nothing (a port probe); anything else is a broken request.
@@ -372,7 +395,10 @@ enum HTTPServer {
             }
             while body.count < contentLength {
                 let toRead = min(chunk.count, contentLength - body.count)
-                let n = recv(fd, &chunk, toRead, 0)
+                guard let n = receive(fd, &chunk, toRead, before: deadline) else {
+                    sendError(fd: fd, status: 408, message: "the request took longer than \(Int(requestSeconds)) s to arrive")
+                    return nil
+                }
                 if n <= 0 {
                     sendError(fd: fd, status: 400, message: "request body shorter than its Content-Length")
                     return nil
@@ -420,23 +446,37 @@ enum HTTPServer {
         return nil
     }
 
+    /// The parts of a multipart/form-data body. A delimiter counts only at the start of the body or of a line, and only
+    /// when followed by CRLF (another part) or "--" (the end); a match anywhere else is audio that happens to contain the
+    /// boundary's bytes, and treating it as a delimiter would cut the file short.
     private static func parseMultipart(body: Data, boundary: String) -> [MultipartPart] {
-        let delim = Data("--\(boundary)".utf8)
+        let dash = Data("--\(boundary)".utf8), lineDash = Data("\r\n--\(boundary)".utf8)
         let headerSep = Data("\r\n\r\n".utf8)
+
+        func delimiter(from start: Data.Index) -> (start: Data.Index, after: Data.Index, last: Bool)? {
+            var from = start
+            while from < body.endIndex {
+                let match: Range<Data.Index>
+                if from == body.startIndex && body.starts(with: dash) {
+                    match = from..<(from + dash.count)
+                } else if let m = body.range(of: lineDash, in: from..<body.endIndex) {
+                    match = m
+                } else {
+                    return nil
+                }
+                var j = match.upperBound
+                if j + 1 < body.endIndex && body[j] == 45 && body[j + 1] == 45 { return (match.lowerBound, j + 2, true) }
+                while j < body.endIndex && (body[j] == 32 || body[j] == 9) { j += 1 }  // transport padding
+                if j + 1 < body.endIndex && body[j] == 13 && body[j + 1] == 10 { return (match.lowerBound, j + 2, false) }
+                from = match.lowerBound + 1  // inside the payload: keep looking
+            }
+            return nil
+        }
+
         var parts: [MultipartPart] = []
-        var cursor = body.startIndex
-        while let start = body.range(of: delim, in: cursor..<body.endIndex) {
-            var partStart = start.upperBound
-            // "--" after boundary marks final boundary
-            if partStart + 2 <= body.endIndex && body[partStart] == 45 && body[partStart + 1] == 45 { break }
-            if partStart + 2 <= body.endIndex && body[partStart] == 13 && body[partStart + 1] == 10 {
-                partStart += 2
-            }
-            guard let next = body.range(of: delim, in: partStart..<body.endIndex) else { break }
-            var partEnd = next.lowerBound
-            if partEnd >= partStart + 2 && body[partEnd - 2] == 13 && body[partEnd - 1] == 10 {
-                partEnd -= 2
-            }
+        guard var current = delimiter(from: body.startIndex) else { return [] }
+        while !current.last, let next = delimiter(from: current.after) {
+            let partStart = current.after, partEnd = next.start
             if let hEnd = body.range(of: headerSep, in: partStart..<partEnd),
                let hStr = String(data: body[partStart..<hEnd.lowerBound], encoding: .utf8) {
                 var name = ""
@@ -455,7 +495,7 @@ enum HTTPServer {
                     parts.append(MultipartPart(name: name, filename: filename, data: Data(body[hEnd.upperBound..<partEnd])))
                 }
             }
-            cursor = next.lowerBound
+            current = next
         }
         return parts
     }
@@ -480,6 +520,7 @@ enum HTTPServer {
         case 404: "Not Found"
         case 405: "Method Not Allowed"
         case 411: "Length Required"
+        case 408: "Request Timeout"
         case 413: "Payload Too Large"
         case 422: "Unprocessable Content"
         case 431: "Request Header Fields Too Large"

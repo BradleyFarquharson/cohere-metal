@@ -23,7 +23,29 @@ public final class Model {
         let decoder: Decoder
         let eos: Int
         let max_length: Int
-        let prompts: [String: [Int]]
+        /// Per-language prompt token IDs: prompts[language][mode] (e.g. prompts["zh"]["clean"]).
+        /// Decodes legacy flat English-only exports ([mode: [Int]]) as ["en": flat].
+        let prompts: [String: [String: [Int]]]
+
+        enum CodingKeys: String, CodingKey {
+            case model, mel, encoder, decoder, eos, max_length, prompts
+        }
+
+        public init(from decoder: Swift.Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            model = try c.decode(String.self, forKey: .model)
+            mel = try c.decode(Mel.self, forKey: .mel)
+            encoder = try c.decode(Encoder.self, forKey: .encoder)
+            self.decoder = try c.decode(Decoder.self, forKey: .decoder)
+            eos = try c.decode(Int.self, forKey: .eos)
+            max_length = try c.decode(Int.self, forKey: .max_length)
+            if let nested = try? c.decode([String: [String: [Int]]].self, forKey: .prompts) {
+                prompts = nested
+            } else {
+                let flat = try c.decode([String: [Int]].self, forKey: .prompts)
+                prompts = ["en": flat]
+            }
+        }
     }
 
     struct Entry: Decodable {

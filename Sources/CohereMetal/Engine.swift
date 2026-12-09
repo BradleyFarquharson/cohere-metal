@@ -147,7 +147,7 @@ public final class Engine {
         decCosSin = ropeTablePacked(maxLen + 8, cfg.decoder.head_dim, cfg.decoder.rope_theta)
         try warmPipelines()
         guard cfg.decoder.dim == 1024 else { throw EngineError.badModel("dec_next expects a decoder width of 1024") }
-        guard cfg.prompts.values.allSatisfy({ $0.count <= Engine.maxRows }) else { throw EngineError.badModel("prompt longer than \(Engine.maxRows)") }
+        guard cfg.prompts.values.allSatisfy({ $0.values.allSatisfy { $0.count <= Engine.maxRows } }) else { throw EngineError.badModel("prompt longer than \(Engine.maxRows)") }
         encRefs = try resolveEncoder(subConv0W: subConv0WOff, subDw1W: subDw1WOff, subDw2W: subDw2WOff, encDwW: encDwWOffs)
         try quantizeDecoder(int4: int4, rows: rows)
     }
@@ -390,18 +390,19 @@ public final class Engine {
     // MARK: - public API
 
     /// Transcribes 16 kHz mono samples in [-1, 1).
-    public func transcribe(_ audio: [Float], mode: Mode = .clean) throws -> (text: String, timing: Timing) {
+    public func transcribe(_ audio: [Float], mode: Mode = .clean, language: String = "en") throws -> (text: String, timing: Timing) {
         var timing = Timing()
         let limit = Int((cfg.mel.max_clip_s - cfg.mel.overlap_s) * 16000)
         let chunks = audio.count <= limit ? [audio[...]] : Engine.split(audio, config: cfg.mel)
         var texts: [String] = []
         for chunk in chunks {
-            let (text, t) = try transcribeChunk(chunk, mode: mode)
+            let (text, t) = try transcribeChunk(chunk, mode: mode, language: language)
             timing.mel += t.mel; timing.encoder += t.encoder; timing.decoder += t.decoder
             timing.tokens += t.tokens; timing.steps += t.steps; timing.cpuEncode += t.cpuEncode
             if !text.isEmpty { texts.append(text) }
         }
-        return (texts.joined(separator: " "), timing)
+        let sep = (language == "zh" || language == "ja") ? "" : " "
+        return (texts.joined(separator: sep), timing)
     }
 
     /// Splits long audio at its quietest point near each 35 s boundary, as Cohere's feature extractor does.
@@ -439,7 +440,7 @@ public final class Engine {
 
     // MARK: - one chunk
 
-    private func transcribeChunk(_ audio: ArraySlice<Float>, mode: Mode) throws -> (String, Timing) {
+    private func transcribeChunk(_ audio: ArraySlice<Float>, mode: Mode, language: String) throws -> (String, Timing) {
         var timing = Timing()
         let t0 = Date()
         let T = audio.count / cfg.mel.hop  // the frames the extractor keeps
@@ -449,7 +450,12 @@ public final class Engine {
         timing.mel = Date().timeIntervalSince(t0)  // the copy; the features themselves are made on the GPU
 
         // decoder state
-        let prompt = cfg.prompts[mode.rawValue]!
+        guard let modePrompts = cfg.prompts[language], let prompt = modePrompts[mode.rawValue] else {
+            let supported = cfg.prompts.keys.sorted().joined(separator: ", ")
+            throw NSError(domain: "CohereMetal", code: 3, userInfo: [
+                NSLocalizedDescriptionKey: "unsupported language '\(language)' (exported: \(supported)). Re-run tools/export.py."
+            ])
+        }
         let tok = tokens.contents().assumingMemoryBound(to: Int32.self)
         for (i, id) in prompt.enumerated() { tok[i] = Int32(id) }
         let st = state.contents().assumingMemoryBound(to: Int32.self)

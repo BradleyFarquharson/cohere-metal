@@ -33,13 +33,14 @@ ALIGN = 16384
 
 def main() -> None:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--model-dir", default=MODEL_ID, help="HF repo id or local snapshot directory")
     parser.add_argument("--out", type=Path, default=Path.home() / ".cache/cohere-metal/nano")
     args = parser.parse_args()
 
     from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
 
-    model = AutoModelForSpeechSeq2Seq.from_pretrained(MODEL_ID, dtype=torch.float32).eval()
-    processor = AutoProcessor.from_pretrained(MODEL_ID)
+    model = AutoModelForSpeechSeq2Seq.from_pretrained(args.model_dir, dtype=torch.float32).eval()
+    processor = AutoProcessor.from_pretrained(args.model_dir)
     sd = {k: v.detach().float() for k, v in model.state_dict().items()}
     enc_cfg, dec_cfg = model.config.encoder_config, model.config.decoder_config
 
@@ -144,10 +145,16 @@ def main() -> None:
         fh.write(b"\0" * ((-offset) % ALIGN))
 
     tok = processor.tokenizer
-    prompts = {}
-    for mode in ("verbatim", "clean"):
-        ids = processor.apply_transcription_request(np.zeros(16000, np.float32), language="en", transcript_mode=mode)
-        prompts[mode] = ids["decoder_input_ids"][0].tolist()
+    languages = ("ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh")
+    prompts: dict[str, dict[str, list[int]]] = {}
+    for lang in (*languages, "auto"):
+        req_lang = None if lang == "auto" else lang
+        prompts[lang] = {}
+        for mode in ("verbatim", "clean"):
+            ids = processor.apply_transcription_request(
+                np.zeros(16000, np.float32), language=req_lang, transcript_mode=mode
+            )
+            prompts[lang][mode] = ids["decoder_input_ids"][0].tolist()
     config = {
         "model": MODEL_ID,
         "revision": Path(model.config._name_or_path).name,

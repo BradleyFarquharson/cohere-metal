@@ -37,12 +37,16 @@ final class AlignmentHeads {
     private let ctcW, ctcB, encW, encB, sub, melW, melB, clsW, clsB: Int
 
     init(gpu: GPU, model: Model) throws {
+        // Asking a bundle for a job it cannot do (the 2.15B model, or an export without the heads) is the caller's
+        // choice to change; a bundle that describes the heads but lacks their weights is damaged.
         guard model.config.encoder.dim == 768 else {
-            throw EngineError.badModel("word timestamps and forced alignment support Nano only")
+            throw EngineError.unsupported("word timestamps and forced alignment support Nano only")
         }
-        guard let align = try JSONDecoder().decode(Index.self, from: Data(contentsOf: model.folder.appendingPathComponent("index.json"))).config.align,
-              model.entries["align.ctc.w"] != nil else {
-            throw EngineError.badModel("this export has no word timestamp heads; run tools/export.py again")
+        guard let align = try JSONDecoder().decode(Index.self, from: Data(contentsOf: model.folder.appendingPathComponent("index.json"))).config.align else {
+            throw EngineError.unsupported("this bundle was exported without word timestamp heads; export it again with them for word times")
+        }
+        guard model.entries["align.ctc.w"] != nil else {
+            throw EngineError.badModel("index.json describes word timestamp heads but their weights are missing")
         }
         guard align.hidden == 256, align.kernel == 5, align.subsampling == 8, align.dilations.count == 4,
               model.config.mel.bins == 128 else {

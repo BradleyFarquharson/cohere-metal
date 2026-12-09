@@ -16,6 +16,9 @@ cohere-metal: Cohere Transcribe 2.0 and Nano on the Mac's GPU.
   cohere-metal align [--language <code>] [--timing] [--srt | --vtt] [--] <audio> <text>
       Force-aligns an existing transcript to an audio clip (<= 35 s) without running the decoder.
       The text may start with a dash ("- Hello there."); after -- nothing is read as an option.
+  cohere-metal serve [--host 127.0.0.1] [--port 8080] [--language <code>|auto] [--verbatim]
+      Keeps the model loaded and answers HTTP requests on this Mac (see "Run it as a local server" in the README):
+      GET /health, POST /v1/warmup, POST /v1/audio/transcriptions, POST /v1/audio/align.
   cohere-metal eval --manifest m.jsonl --out r.jsonl [--language <code>|auto] [--verbatim] [--timestamps | --beam] [--compact <dir>]
       Transcribes every clip in a manifest ({"id", "wav"} per line) and writes {"id", "hyp", "proc_s"} per line,
       plus r.jsonl.meta.json. Used by bench/librispeech.sh. --timestamps adds "words": [[text, start, end], ...].
@@ -226,6 +229,13 @@ do {
                          Double(audio.count) / 16000, (t.total + aligned.alignSeconds) * 1000,
                          t.encoder * 1000, t.cpuEncode * 1000, aligned.alignSeconds * 1000))
         }
+
+    case "serve":
+        let host = option("--host", in: args) ?? "127.0.0.1"
+        let portText = option("--port", in: args) ?? "8080"
+        guard let port = UInt16(portText) else { fail("invalid --port: \(portText)") }
+        let engine = try loadedEngine().engine
+        try HTTPServer.run(engine: engine, host: host, port: port, defaultLanguage: language, defaultMode: mode)
 
     case "bench":
         guard args.count > 1 else { fail(usage) }

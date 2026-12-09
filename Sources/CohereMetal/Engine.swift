@@ -728,7 +728,7 @@ public final class Engine {
         // decoder state
         guard let prompt = cfg.prompts[language]?[mode.rawValue] else {
             let supported = cfg.prompts.keys.sorted().joined(separator: ", ")
-            throw EngineError.badModel("unsupported language '\(language)' (exported: \(supported)). Re-run tools/export.py.")
+            throw EngineError.unsupported("unsupported language '\(language)' (this bundle was exported with: \(supported))")
         }
         let tok = tokens.contents().assumingMemoryBound(to: Int32.self)
         for (i, id) in prompt.enumerated() { tok[i] = Int32(id) }

@@ -22,6 +22,18 @@ final class CohereMetalTests: XCTestCase {
     }
     #endif
 
+    /// `cohere-metal serve` answers 422 for `EngineError.unsupported`, so a language the bundle lacks must throw it.
+    func testLanguageTheBundleLacksIsUnsupported() throws {
+        let folder = Model.defaultFolder
+        try XCTSkipUnless(FileManager.default.fileExists(atPath: folder.appendingPathComponent("index.json").path),
+                          "no exported model at \(folder.path)")
+        let engine = try Engine(folder: folder)
+        let noise = (0..<16000).map { _ in Float.random(in: -0.1...0.1) }  // loud enough to pass the silence check
+        XCTAssertThrowsError(try engine.transcribe(noise, language: "xx")) { error in
+            guard case EngineError.unsupported = error else { return XCTFail("expected .unsupported, got \(error)") }
+        }
+    }
+
     func testLoopDetection() {
         XCTAssertFalse(Engine.hasLoop("This is a normal dictation sentence about Apple Silicon."))
         XCTAssertFalse(Engine.hasLoop("one two three four five six seven eight nine"))

@@ -33,7 +33,7 @@ extension Engine {
             return Transcript(text: text, words: [], timing: timing, alignSeconds: 0, alignmentError: nil)
         }
         guard language != "zh" && language != "ja" else {
-            throw EngineError.badModel("word timestamps for '\(language)' aren't supported yet (Chinese and Japanese are timed by token).")
+            throw EngineError.unsupported("word timestamps for '\(language)' aren't supported yet (Chinese and Japanese are timed by token).")
         }
         if alignment == nil {
             alignment = (try AlignmentHeads(gpu: gpu, model: model), try AlignmentTokenizer(folder: model.folder))
@@ -57,11 +57,11 @@ extension Engine {
     public func align(_ audio: [Float], text: String, language: String = "en") throws
         -> (words: [Word], timing: Timing, alignSeconds: Double, alignmentError: String?) {
         guard language != "zh" && language != "ja" else {
-            throw EngineError.badModel("word timestamps for '\(language)' aren't supported yet (Chinese and Japanese are timed by token).")
+            throw EngineError.unsupported("word timestamps for '\(language)' aren't supported yet (Chinese and Japanese are timed by token).")
         }
         let maxSamples = Int((model.config.mel.max_clip_s * 16000).rounded())
         guard audio.count <= maxSamples else {
-            throw EngineError.badModel("forced alignment supports clips up to \(Int(model.config.mel.max_clip_s)) s (got \(String(format: "%.1f", Double(audio.count) / 16000)) s)")
+            throw EngineError.unsupported("forced alignment supports clips up to \(Int(model.config.mel.max_clip_s)) s (got \(String(format: "%.1f", Double(audio.count) / 16000)) s)")
         }
         if alignment == nil {
             alignment = (try AlignmentHeads(gpu: gpu, model: model), try AlignmentTokenizer(folder: model.folder))

@@ -68,7 +68,13 @@ public final class Model {
         if let env = ProcessInfo.processInfo.environment["COHERE_METAL_DIR"], !env.isEmpty {
             return URL(fileURLWithPath: env, isDirectory: true)
         }
+        #if os(macOS)
         return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cache/cohere-metal/nano", isDirectory: true)
+        #else
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return caches.appendingPathComponent("cohere-metal/nano", isDirectory: true)
+        #endif
     }
 
     public init(device: MTLDevice, folder: URL = Model.defaultFolder) throws {

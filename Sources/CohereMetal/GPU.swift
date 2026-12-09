@@ -10,7 +10,7 @@ public final class GPU {
 
     public init() throws {
         // The kernels use Metal 4's tensor ops (MetalPerformancePrimitives).
-        guard #available(macOS 26, *) else { throw EngineError.needsMacOS26 }
+        guard #available(macOS 26, iOS 26, *) else { throw EngineError.needsMacOS26 }
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
             throw EngineError.noGPU
         }
@@ -56,7 +56,7 @@ public enum EngineError: LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .noGPU: "No Metal GPU"
-        case .needsMacOS26: "Cohere on Metal needs macOS 26 or later"
+        case .needsMacOS26: "Cohere on Metal needs macOS 26 or iOS 26 or later"
         case .missingKernels: "Kernels.metal is missing from the bundle"
         case let .missingModel(path): "No exported model at \(path) (run tools/export.py)"
         case let .badModel(why): "Exported model is not usable: \(why)"

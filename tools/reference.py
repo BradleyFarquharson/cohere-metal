@@ -23,16 +23,34 @@ DIR = Path(os.environ.get("COHERE_METAL_DIR", Path.home() / ".cache/cohere-metal
 
 
 class Weights:
+    """Every tensor of a bundle as fp32, whatever export.py stored it as: fp32, fp16, or one of the two quantized
+    types, which are turned back into the values the engine multiplies by (so a compact bundle reads like any other)."""
+
     def __init__(self, folder: Path = DIR) -> None:
         meta = json.loads((folder / "index.json").read_text())
         self.config = meta["config"]
         raw = np.memmap(folder / "weights.bin", dtype=np.uint8, mode="r")
+        entries = meta["tensors"]
+
+        def read(name: str, dtype: type, shape: list[int]) -> np.ndarray:
+            return np.frombuffer(raw, dtype=dtype, count=int(np.prod(shape)), offset=entries[name]["offset"]).reshape(shape)
+
         self.t: dict[str, torch.Tensor] = {}
-        for name, e in meta["tensors"].items():
-            dt = np.float16 if e["dtype"] == "f16" else np.float32
-            n = int(np.prod(e["shape"]))
-            arr = np.frombuffer(raw, dtype=dt, count=n, offset=e["offset"]).reshape(e["shape"])
-            self.t[name] = torch.from_numpy(arr.astype(np.float32))
+        for name, e in entries.items():
+            shape, kind = e["shape"], e["dtype"]
+            if kind == "i8":  # int8 [rows, K], and an fp32 scale per row in <name>.s (export.quantize_i8)
+                arr = read(name, np.int8, shape).astype(np.float32) * read(name + ".s", np.float32, [shape[0], 1])
+            elif kind == "q4":  # 4 bits each in groups of 32, and an fp16 (scale, offset) per group (export.quantize_q4)
+                rows, k = shape
+                packed = read(name, np.uint8, [rows, k // 32, 16])  # a byte holds elements i (low half) and i + 16
+                q = np.concatenate([packed & 15, packed >> 4], axis=-1).astype(np.float32)
+                sm = read(name + ".s", np.float16, [rows, k // 32, 2]).astype(np.float32)
+                arr = (q * sm[..., :1] + sm[..., 1:]).reshape(rows, k)
+            elif kind in ("f16", "f32"):
+                arr = read(name, np.float16 if kind == "f16" else np.float32, shape).astype(np.float32)
+            else:
+                raise ValueError(f"{name} has unknown type {kind}")
+            self.t[name] = torch.from_numpy(arr)
 
     def __getitem__(self, k: str) -> torch.Tensor:
         return self.t[k]
@@ -154,7 +172,8 @@ def decode(W: Weights, enc: torch.Tensor, prompt: list[int], record: dict | None
             h = rms(x, W[o + "final_layernorm"], eps) @ W[o + "mlp.gu.w"].T
             g, u = h.chunk(2, -1)
             x = x + (F.silu(g) * u) @ W[o + "mlp.down.w"].T
-        logits = rms(x[-1:], W["dec.norm"], eps) @ W["dec.embed"].T
+        # the output head: its own matrix when the bundle stores one (untied or quantized), else the embedding
+        logits = rms(x[-1:], W["dec.norm"], eps) @ W.t.get("dec.head.w", W["dec.embed"]).T
         if record is not None and "logits0" not in record:
             record["logits0"] = logits[0].clone()
         nxt = int(logits[0].argmax())

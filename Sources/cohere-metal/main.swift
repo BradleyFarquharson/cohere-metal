@@ -91,7 +91,8 @@ let language: String = (option("--language", in: args) ?? option("-l", in: args)
 let subtitles = args.contains("--srt") ? "srt" : args.contains("--vtt") ? "vtt" : nil
 let timestamps = args.contains("--timestamps") || subtitles != nil
 // COHERE_METAL_INT4: decoder roles kept at 4 bits ("all", the default; "none" for an all-int8 decoder; or a comma list
-// of Engine.Role names). The encoder always runs in fp16.
+// of Engine.Role names). It applies to decoder matrices the bundle stores as fp16; a bundle exported with them already
+// quantized runs them as stored (see Engine.int4Roles).
 let int4: Set<Engine.Role> = {
     let v = ProcessInfo.processInfo.environment["COHERE_METAL_INT4"] ?? "all"
     if v == "all" { return Set(Engine.Role.allCases) }
@@ -395,7 +396,10 @@ do {
         let meta: [String: Any] = [
             "engine": "cohere-metal", "model": engine.model.config.model, "mode": mode.rawValue, "language": language, "timestamps": timestamps,
             "encoder": encoderBackend.rawValue,
-            "int4": int4.count == Engine.Role.allCases.count ? "all" : int4.map(\.rawValue).sorted().joined(separator: ","),
+            // what ran, not what COHERE_METAL_INT4 asked for: a bundle with quantized weights runs them as stored
+            "int4": engine.int4Roles.count == Engine.Role.allCases.count ? "all"
+                : engine.int4Roles.isEmpty ? "none" : engine.int4Roles.map(\.rawValue).sorted().joined(separator: ","),
+            "encoder_weights": engine.encoderWeights,
             "load_s": loadS, "ready_s": readyS, "clips": clips.count, "failed": failed, "audio_s": audioS, "proc_s": procS,
             "chip": chipName(), "macos": ProcessInfo.processInfo.operatingSystemVersionString,
             "timing": "wall clock around Engine.transcribe on 16 kHz samples in memory (features + GPU + detokenize)",
@@ -448,19 +452,25 @@ do {
 
     case "gemmbench":
         // Checks and times the sequence matrix multiply (encoder) for each tile and shape.
+        // Pass "quick" for representative shapes, "q8" to benchmark native Metal 4 int8 encoder GEMM.
         let gpu = try GPU()
         let quick = args.dropFirst().contains("quick")
-        let m256 = quick ? [608, 4600] : [608, 1200, 4600]
-        for M in m256 {
-            try GemmProbe.run(gpu: gpu, M: M, N: 256, K: 256, epi: 3)
+        let q8 = args.dropFirst().contains("q8")
+        if !q8 {
+            let m256 = quick ? [608, 4600] : [608, 1200, 4600]
+            for M in m256 {
+                try GemmProbe.run(gpu: gpu, M: M, N: 256, K: 256, epi: 3)
+            }
         }
         let mEnc = quick ? [38, 75, 269] : [38, 65, 75, 138, 269, 397]
-        let shapes: [(Int, Int, Int32)] = quick
-            ? [(768, 4096, 5), (2304, 768, 1), (768, 2304, 4), (2304, 768, 0), (768, 768, 2), (768, 768, 4), (8192, 768, 0)]
-            : [(768, 4096, 5), (2304, 768, 1), (768, 2304, 4), (2304, 768, 0), (768, 768, 2), (768, 768, 4), (768, 768, 5), (2048, 768, 0), (8192, 768, 0)]
+        let shapes: [(Int, Int, Int32)] = q8
+            ? [(2304, 768, 1), (768, 2304, 4), (2304, 768, 0), (768, 768, 2), (768, 768, 4), (768, 768, 5)]
+            : quick
+                ? [(768, 4096, 5), (2304, 768, 1), (768, 2304, 4), (2304, 768, 0), (768, 768, 2), (768, 768, 4), (8192, 768, 0)]
+                : [(768, 4096, 5), (2304, 768, 1), (768, 2304, 4), (2304, 768, 0), (768, 768, 2), (768, 768, 4), (768, 768, 5), (2048, 768, 0), (8192, 768, 0)]
         for M in mEnc {
             for (N, K, epi) in shapes {
-                try GemmProbe.run(gpu: gpu, M: M, N: N, K: K, epi: epi)
+                try GemmProbe.run(gpu: gpu, M: M, N: N, K: K, epi: epi, q8: q8)
             }
         }
 

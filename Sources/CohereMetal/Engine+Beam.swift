@@ -46,9 +46,9 @@ extension Engine {
                 // Same rows per threadgroup as the output layer's own kernel: the single-row decode dispatches this
                 // copy from the indirect slot that `head.perGroup` sizes.
                 let pipe = try gpu.pipeline("gemv_q8_r\(head.perGroup / 8)", ints: [0: Epi.float.rawValue],
-                                            bools: [2: true, 4: true, 6: false])
+                                            bools: [2: true, 4: true, 5: true, 6: false])
                 headFloat = Mat(wBuf: head.wBuf, q: head.q, s: head.s, pipeline: pipe,
-                                perGroup: head.perGroup, threads: 256, tgBytes: 16,
+                                perGroup: head.perGroup, threads: 256, tgBytes: head.tgBytes,
                                 multiRow: head.multiRow, multiPerGroup: 8, multiThreads: 256)
             }
             decNextMargin = try gpu.pipeline("dec_next_margin")

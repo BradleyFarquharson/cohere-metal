@@ -654,6 +654,7 @@ inline void gemv_store(thread float (&acc)[GV_ROWS][NV], thread float (&acc2)[GV
 }
 
 // int8 weights, one fp32 scale per row (w = q * scale). Each lane reads 16 weights at a time; K must be a multiple of 512.
+// With TG_CACHE on NV == 1, x (with optional RMSNorm * normW) is loaded once into threadgroup memory for all simdgroups.
 template <int GV_ROWS, int NV>
 kernel void gemv_q8(device const char *W [[buffer(0)]],
                     device const void *xin [[buffer(1)]],
@@ -662,6 +663,7 @@ kernel void gemv_q8(device const char *W [[buffer(0)]],
                     constant GemvParams &p [[buffer(4)]],
                     device const DecState *st [[buffer(5)]],
                     device const float *normW [[buffer(6)]],
+                    threadgroup float *tgBuf [[threadgroup(0)]],
                     uint tg [[threadgroup_position_in_grid]],
                     uint lane [[thread_index_in_simdgroup]],
                     uint sg [[simdgroup_index_in_threadgroup]],
@@ -677,6 +679,69 @@ kernel void gemv_q8(device const char *W [[buffer(0)]],
     for (int v = 0; v < NV; ++v) {
         ss[v] = 0;
         for (int r = 0; r < GV_ROWS; ++r) { acc[r][v] = 0; acc2[r][v] = 0; }
+    }
+    const bool needNormSS = NORM_ && !(EPI == EPI_ARGMAX && SKIP_INV_);
+    if (NV == 1 && TG_CACHE_) {
+        threadgroup float4 *xf = (threadgroup float4 *)tgBuf;
+        threadgroup float *tgPart = tgBuf + p.K;
+        const uint tid = sg * 32 + lane, tpg = nsg * 32;
+        float ss_loc = 0;
+        for (int i = int(tid) * 4; i < p.K; i += int(tpg) * 4) {
+            float4 v;
+            if (NORM_) {
+                v = *(device const float4 *)((device const float *)xin + i);
+                if (needNormSS) ss_loc += dot(v, v);
+                v *= *(device const float4 *)(normW + i);
+            } else {
+                v = float4(*(device const half4 *)((device const half *)xin + i));
+            }
+            xf[i >> 2] = v;
+        }
+        if (needNormSS) {
+            ss_loc = simd_sum(ss_loc);
+            if (lane == 0) tgPart[sg] = ss_loc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float invPre = 1.0f;
+        if (needNormSS) {
+            float s = (lane < nsg) ? tgPart[lane] : 0.0f;
+            invPre = rsqrt(simd_sum(s) / p.K + p.eps);
+        }
+        if (row0 < p.N) {
+            for (int k = int(lane) * 16; k < p.K; k += 512) {
+                const int k4 = k >> 2;
+                const float4 x0 = xf[k4], x1 = xf[k4 + 1], x2 = xf[k4 + 2], x3 = xf[k4 + 3];
+                _Pragma("unroll")
+                for (int r = 0; r < GV_ROWS; ++r) {
+                    if (row0 + r >= p.N) continue;
+                    const int row = row0 + r;
+                    const uint4 w = *(device const uint4 *)(W + row * p.K + k);
+                    float4 s0 = float4(as_type<char4>(w.x)) * x0;
+                    float4 s1 = float4(as_type<char4>(w.y)) * x1;
+                    s0 = fma(float4(as_type<char4>(w.z)), x2, s0);
+                    s1 = fma(float4(as_type<char4>(w.w)), x3, s1);
+                    const float4 f = s0 + s1;
+                    acc[r][0] += (f.x + f.y) + (f.z + f.w);
+                    if (paired) {
+                        const uint4 w2 = *(device const uint4 *)(W + (row + p.N) * p.K + k);
+                        float4 u0 = float4(as_type<char4>(w2.x)) * x0;
+                        float4 u1 = float4(as_type<char4>(w2.y)) * x1;
+                        u0 = fma(float4(as_type<char4>(w2.z)), x2, u0);
+                        u1 = fma(float4(as_type<char4>(w2.w)), x3, u1);
+                        const float4 fu = u0 + u1;
+                        acc2[r][0] += (fu.x + fu.y) + (fu.z + fu.w);
+                    }
+                }
+            }
+            _Pragma("unroll")
+            for (int r = 0; r < GV_ROWS; ++r) {
+                if (row0 + r >= p.N) continue;
+                acc[r][0] *= rowScale[row0 + r];
+                if (paired) acc2[r][0] *= rowScale[row0 + r + p.N];
+            }
+        }
+        gemv_store<GV_ROWS, NV>(acc, acc2, ss, out, p, M, row0, lane, lane, sg, nsg, tg, tgArg, invPre);
+        return;
     }
     if (row0 < p.N) {
         if (NV == 1) {
@@ -1000,15 +1065,15 @@ kernel void gemv_q4(device const uint4 *W [[buffer(0)]],
 }
 
 template [[host_name("gemv_q8_r1")]] kernel void gemv_q8<1, 1>(device const char *, device const void *,
-    device const float *, device void *, constant GemvParams &, device const DecState *, device const float *, uint, uint, uint, uint);
+    device const float *, device void *, constant GemvParams &, device const DecState *, device const float *, threadgroup float *, uint, uint, uint, uint);
 template [[host_name("gemv_q8_r2")]] kernel void gemv_q8<2, 1>(device const char *, device const void *,
-    device const float *, device void *, constant GemvParams &, device const DecState *, device const float *, uint, uint, uint, uint);
+    device const float *, device void *, constant GemvParams &, device const DecState *, device const float *, threadgroup float *, uint, uint, uint, uint);
 template [[host_name("gemv_q8_r4")]] kernel void gemv_q8<4, 1>(device const char *, device const void *,
-    device const float *, device void *, constant GemvParams &, device const DecState *, device const float *, uint, uint, uint, uint);
+    device const float *, device void *, constant GemvParams &, device const DecState *, device const float *, threadgroup float *, uint, uint, uint, uint);
 template [[host_name("gemv_q8_r8")]] kernel void gemv_q8<8, 1>(device const char *, device const void *,
-    device const float *, device void *, constant GemvParams &, device const DecState *, device const float *, uint, uint, uint, uint);
+    device const float *, device void *, constant GemvParams &, device const DecState *, device const float *, threadgroup float *, uint, uint, uint, uint);
 template [[host_name("gemv_q8_r1_rows")]] kernel void gemv_q8<1, 8>(device const char *, device const void *,
-    device const float *, device void *, constant GemvParams &, device const DecState *, device const float *, uint, uint, uint, uint);
+    device const float *, device void *, constant GemvParams &, device const DecState *, device const float *, threadgroup float *, uint, uint, uint, uint);
 template [[host_name("gemv_q4_r1")]] kernel void gemv_q4<1, 1, 32>(device const uint4 *, device const void *,
     device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, threadgroup float *, uint, uint, uint, uint);
 template [[host_name("gemv_q4_r2")]] kernel void gemv_q4<2, 1, 32>(device const uint4 *, device const void *,

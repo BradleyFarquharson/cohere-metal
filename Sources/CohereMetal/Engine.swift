@@ -337,10 +337,13 @@ public final class Engine {
                 return Mat(wBuf: info.buf, q: q, s: sc, pipeline: pipeline, perGroup: perGroup, threads: threads, tgBytes: tgBytes,
                            multiRow: multiRow, multiPerGroup: 8, multiThreads: 256)
             } else {
-                let r = rowChoice[role] ?? (role == .gateUp ? 2 : 4)
-                let pipeline = try gpu.pipeline("gemv_q8_r\(r)", ints: [0: epi.rawValue], bools: [2: true, 4: norm, 6: role == .head])
-                let multiRow = try gpu.pipeline("gemv_q8_r1_rows", ints: [0: epi.rawValue], bools: [2: true, 4: norm, 6: false])
-                return Mat(wBuf: info.buf, q: q, s: sc, pipeline: pipeline, perGroup: 8 * r, threads: 256, tgBytes: 16,
+                let K = model.entries[name]!.shape[1]
+                let r = rowChoice[role] ?? ((role == .gateUp || role == .head || role == .qkv) ? 2 : 4)
+                let tgCache = norm
+                let pipeline = try gpu.pipeline("gemv_q8_r\(r)", ints: [0: epi.rawValue], bools: [2: true, 4: norm, 5: tgCache, 6: role == .head])
+                let multiRow = try gpu.pipeline("gemv_q8_r1_rows", ints: [0: epi.rawValue], bools: [2: true, 4: norm, 5: false, 6: false])
+                let tgBytes = tgCache ? (K + 16) * 4 : 16
+                return Mat(wBuf: info.buf, q: q, s: sc, pipeline: pipeline, perGroup: 8 * r, threads: 256, tgBytes: tgBytes,
                            multiRow: multiRow, multiPerGroup: 8, multiThreads: 256)
             }
         }

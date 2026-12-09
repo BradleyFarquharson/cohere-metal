@@ -74,6 +74,31 @@ public enum GemmProbe {
                 }
                 if maxErr > 0.05 { line += " [\(tm)x\(tn)/\(g) err \(String(format: "%.3f", maxErr))]" }
             }
+            if epi == 5 {
+                // Again with the residual epilogue (out += y) into zeros: a tile whose output elements are held by more
+                // than one simdgroup adds them twice and the adds race, which a plain store (the same value written
+                // twice) hides. Such a tile must never serve a residual multiply.
+                let check = try gpu.pipeline("gemm_\(tm)x\(tn)_\(g)", ints: [0: 4], bools: [1: false])
+                memset(by.contents(), 0, M * N * 4)
+                let cb = gpu.queue.makeCommandBuffer()!
+                let e = cb.makeComputeCommandEncoder()!
+                e.setComputePipelineState(check)
+                e.setBuffer(bx, offset: 0, index: 0)
+                e.setBuffer(pool[0], offset: 0, index: 1)
+                e.setBuffer(bb, offset: 0, index: 2)
+                e.setBuffer(by, offset: 0, index: 3)
+                e.setBytes(&params, length: 16, index: 4)
+                e.dispatchThreadgroups(MTLSize(width: (N + tn - 1) / tn, height: (M + tm - 1) / tm, depth: 1),
+                                       threadsPerThreadgroup: MTLSize(width: 32 * g, height: 1, depth: 1))
+                e.endEncoding(); cb.commit(); cb.waitUntilCompleted()
+                let got = UnsafeBufferPointer(start: by.contents().assumingMemoryBound(to: Float.self), count: M * N)
+                var maxErr: Float = 0
+                for i in 0..<(M * N) { maxErr = max(maxErr, abs(got[i] - ref[i])) }
+                if maxErr > 0.05 {
+                    line += " [\(tm)x\(tn)/\(g) residual WRONG \(String(format: "%.3f", maxErr))]"
+                    continue
+                }
+            }
             var best = Double.infinity
             for _ in 0..<3 {
                 let cb = gpu.queue.makeCommandBuffer()!

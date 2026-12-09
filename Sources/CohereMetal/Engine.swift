@@ -4,11 +4,11 @@ import Metal
 
 /// Cohere Transcribe 2.0 Nano on the GPU: audio in, text out. Not thread-safe; one transcription at a time.
 public final class Engine {
-    public enum Mode: String { case verbatim, clean }
+    public enum Mode: String, Sendable { case verbatim, clean }
     /// Where the encoder runs. The decoder always runs on the GPU.
-    public enum EncoderBackend: String { case gpu, neuralEngine = "ane" }
+    public enum EncoderBackend: String, Sendable { case gpu, neuralEngine = "ane" }
 
-    public struct Timing {
+    public struct Timing: Sendable {
         public var mel: Double = 0, encoder: Double = 0, decoder: Double = 0, cpuEncode: Double = 0, tokens = 0, steps = 0
         public var total: Double { mel + encoder + decoder }
         public init() {}
@@ -183,7 +183,7 @@ public final class Engine {
 
     /// The decoder's matrices, by role. Each is stored as int8 (a scale per row) or 4-bit (a scale and offset per group
     /// of 32), chosen per role: `int4` lists the roles kept at 4 bits.
-    public enum Role: String, CaseIterable { case qkv, selfO = "self-o", crossQ = "cross-q", crossO = "cross-o", gateUp = "gate-up", down, head }
+    public enum Role: String, CaseIterable, Sendable { case qkv, selfO = "self-o", crossQ = "cross-q", crossO = "cross-o", gateUp = "gate-up", down, head }
 
     /// One quantised matrix in `packed`, with the pipelines that multiply by it: one token, or several (the prompt).
     struct Mat {
@@ -628,6 +628,32 @@ public final class Engine {
         timing.tokens = d.ids.count
         timing.steps = d.steps
         return (detok.decode(d.ids), timing, d.hitCap)
+    }
+
+    /// Runs only mel + GPU encoder + word timestamp heads (skipping the decoder), for forced alignment of an existing transcript.
+    /// `timing.encoder` is the wall-clock time of that pass, from the first command encoded to the GPU finishing, so
+    /// `timing.total` is the whole call as the caller waits for it (as it is for a transcription, where the decoder's
+    /// share holds the time off the GPU). `timing.cpuEncode` is the part of it spent encoding and submitting commands.
+    func encodeForAlignment(_ audio: ArraySlice<Float>, heads: AlignmentHeads) throws -> (T: Int, T3: Int, timing: Timing) {
+        var timing = Timing()
+        let (T, T1, T2, T3) = frames(audio.count)
+        guard T >= 2 else { return (T, T3, timing) }
+        let t0 = Date()
+        audio.withUnsafeBytes { _ = memcpy(audioBuf.contents(), $0.baseAddress!, $0.count) }
+        timing.mel = Date().timeIntervalSince(t0)
+        let t1 = Date()
+        let cb = gpu.queue.makeCommandBuffer()!
+        let pass = Pass(cb, profiler: profiler)
+        encodeMel(pass, samples: audio.count, T: T, audio: audioBuf, mel: melBuf, stats: melStats)
+        encodeEncoder(pass, T: T, T1: T1, T2: T2, T3: T3, heads: heads)
+        heads.encode(pass, T: T, T3: T3, mel: melBuf, melStats: melStats)
+        pass.end()
+        cb.commit()
+        timing.cpuEncode = Date().timeIntervalSince(t1)
+        cb.waitUntilCompleted()
+        if let error = cb.error { throw error }
+        timing.encoder = Date().timeIntervalSince(t1)
+        return (T, T3, timing)
     }
 
     /// The decoder over one chunk's encoder output in `cross` (T3 rows): `prefix` encodes anything that must run first

@@ -13,6 +13,9 @@ cohere-metal: Cohere Transcribe 2.0 Nano on the Mac's GPU.
       --srt and --vtt print subtitles made from the word times.
       --compact runs the 200 MB model made by tools/build_compact.sh (no word times yet). $COHERE_METAL_COMPACT does the same.
       --beam takes a second look at uncertain words: a little more accurate, slower on hard clips (no word times yet).
+  cohere-metal align [--language <code>] [--timing] [--srt | --vtt] [--] <audio> <text>
+      Force-aligns an existing transcript to an audio clip (<= 35 s) without running the decoder.
+      The text may start with a dash ("- Hello there."); after -- nothing is read as an option.
   cohere-metal eval --manifest m.jsonl --out r.jsonl [--language <code>|auto] [--verbatim] [--timestamps] [--compact <dir>] [--beam]
       Transcribes every clip in a manifest ({"id", "wav"} per line) and writes {"id", "hyp", "proc_s"} per line,
       plus r.jsonl.meta.json. Used by bench/librispeech.sh. --timestamps adds "words": [[text, start, end], ...].
@@ -37,6 +40,36 @@ func readAudio(_ path: String) throws -> [Float] {
 func option(_ name: String, in args: [String]) -> String? {
     guard let i = args.firstIndex(of: name), i + 1 < args.count else { return nil }
     return args[i + 1]
+}
+
+/// The `align` command's arguments (everything after the word "align"): its options, then the audio path and the
+/// transcript. Only align's own flags are options, so transcript text that starts with a dash stays text, and
+/// nothing after `--` is an option. Returns nil when the audio path or the text is missing, or when something that
+/// looks like an option comes before the audio path.
+func parseAlignArguments(_ args: [String])
+    -> (audio: String, text: String, language: String?, timing: Bool, subtitles: String?)? {
+    var positional: [String] = []
+    var language: String?, timing = false, subtitles: String?
+    var optionsEnded = false
+    var idx = 0
+    while idx < args.count {
+        let a = args[idx]
+        idx += 1
+        if !optionsEnded {
+            switch a {
+            case "--": optionsEnded = true; continue
+            case "--language", "-l":
+                guard idx < args.count else { return nil }
+                language = args[idx].lowercased(); idx += 1; continue
+            case "--timing": timing = true; continue
+            case "--srt", "--vtt": if subtitles != "srt" { subtitles = String(a.dropFirst(2)) }; continue
+            default: if positional.isEmpty && a.hasPrefix("-") { return nil }  // an unknown option, not an audio path
+            }
+        }
+        positional.append(a)
+    }
+    guard positional.count >= 2 else { return nil }
+    return (positional[0], positional.dropFirst().joined(separator: " "), language, timing, subtitles)
 }
 
 func chipName() -> String {
@@ -162,6 +195,33 @@ do {
                              Double(audio.count) / 16000, (t.total + result.alignSeconds) * 1000, t.encoder * 1000,
                              t.decoder * 1000, t.tokens) + (timestamps ? String(format: "; aligning words %.2f ms", result.alignSeconds * 1000) : ""))
             }
+        }
+
+    case "align":
+        // align reads its own options: the global ones above scan every argument, transcript text included.
+        guard let parsed = parseAlignArguments(Array(args.dropFirst())) else { fail(usage) }
+        let transcriptText = parsed.text, subtitles = parsed.subtitles
+        let engine = try Engine(int4: int4, encoder: encoderBackend)
+        let audio = try readAudio(parsed.audio)
+        let aligned = try engine.align(audio, text: transcriptText, language: parsed.language ?? "en")
+        if let subtitles {
+            print(Subtitles.render(aligned.words, format: subtitles), terminator: "")
+        } else {
+            var json: [String: Any] = [
+                "text": transcriptText,
+                "words": aligned.words.map { ["text": $0.text, "start": $0.start, "end": $0.end] },
+            ]
+            if let error = aligned.alignmentError { json["alignment_error"] = error }
+            let data = try JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys])
+            print(String(decoding: data, as: UTF8.self))
+        }
+        if parsed.timing {
+            // Wall-clock, like transcribe --timing: the encoder + heads pass from the first command encoded to the
+            // GPU finishing, then matching the words on the CPU.
+            let t = aligned.timing
+            fail0(String(format: "  %.1f s of audio aligned in %.2f ms (encoder + heads %.2f ms, %.2f ms of it encoding commands; matching words %.2f ms)",
+                         Double(audio.count) / 16000, (t.total + aligned.alignSeconds) * 1000,
+                         t.encoder * 1000, t.cpuEncode * 1000, aligned.alignSeconds * 1000))
         }
 
     case "bench":

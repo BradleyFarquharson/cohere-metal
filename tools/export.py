@@ -26,13 +26,29 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 
 import numpy as np
 import torch
+from huggingface_hub import snapshot_download
 
 MODEL_ID = "CohereLabs/cohere-transcribe-2.0-nano"
 ALIGN = 16384
+
+
+def checkpoint_snapshot(source: str) -> tuple[Path, str | None, str | None]:
+    """Return the directory both loaders should use, and its Hub repo and commit if known."""
+    folder = Path(source).expanduser()
+    if not folder.is_dir():
+        snapshot = Path(snapshot_download(source, ignore_patterns=["tests/*"]))
+        return snapshot, source, snapshot.name
+
+    snapshot = folder.resolve()
+    cache_repo = snapshot.parent.parent.name
+    if snapshot.parent.name == "snapshots" and cache_repo.startswith("models--") and re.fullmatch(r"[0-9a-f]{40}", snapshot.name):
+        return snapshot, cache_repo.removeprefix("models--").replace("--", "/"), snapshot.name
+    return snapshot, None, None
 
 
 def quantize_i8(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -81,8 +97,9 @@ def main() -> None:
 
     from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
 
-    model = AutoModelForSpeechSeq2Seq.from_pretrained(args.model_dir, dtype=torch.float32).eval()
-    processor = AutoProcessor.from_pretrained(args.model_dir)
+    snapshot, source_repo, revision = checkpoint_snapshot(args.model_dir)
+    model = AutoModelForSpeechSeq2Seq.from_pretrained(snapshot, dtype=torch.float32).eval()
+    processor = AutoProcessor.from_pretrained(snapshot)
     sd = {k: v.detach().float() for k, v in model.state_dict().items()}
     enc_cfg, dec_cfg = model.config.encoder_config, model.config.decoder_config
 
@@ -292,8 +309,9 @@ def main() -> None:
             )
             prompts[lang][mode] = ids["decoder_input_ids"][0].tolist()
     config = {
-        "model": args.model_name or model_id,
-        "revision": getattr(model.config, "_commit_hash", None) or Path(model.config._name_or_path).name,
+        "model": args.model_name or source_repo or model_id,
+        "source_repo": source_repo,
+        "revision": revision,
         "encoder_quant": args.encoder_quant,
         "decoder_quant": args.decoder_quant,
         "mel": {"n_fft": fe.n_fft, "hop": fe.hop_length, "win": fe.win_length, "bins": fe.feature_size,

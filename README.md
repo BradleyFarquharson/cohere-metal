@@ -216,6 +216,8 @@ try engine.waitForNeuralEngine()                  // optional: block until it's 
 
 `tools/reference.py check <wav>` runs a plain fp32 PyTorch forward pass over the exported weights and compares its tokens with Cohere's own implementation. The LibriSpeech table above compares the finished engine with Cohere's code on 2,620 clips.
 
+Hub exports record the source repository and commit, independently of `--model-name`. For a loose local checkpoint or an older bundle without a recorded Hub commit, use `tools/reference.py check --model-dir /path/to/original/checkpoint clip.wav`; the checker won't substitute the latest Hub weights.
+
 ## A quirk in the released weights
 
 One row of the CTC head that times words (`aux_ctc.heads.8`, the row for the Greek word piece "διαίτε", id 8834) is about four times larger than the rest: its length is 506, where the median row is 121 and the next largest 152. It wins every frame. On 40 test-clean clips it was the top choice in all 3,470 frames, ahead of the next token by 635 logits on average. Word times still come out right, because forced alignment only compares the tokens in the transcript, and this row lowers all of them by the same amount. But anyone reading the head's own predictions, without a transcript, gets "διαίτε" everywhere. The engine leaves the row as released, so its times match transformers'.

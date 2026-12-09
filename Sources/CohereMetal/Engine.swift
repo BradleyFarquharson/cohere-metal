@@ -61,6 +61,15 @@ public final class Engine {
     static let maxRows = 8
     // The decoder's matrices re-packed at load (see quantizeDecoder), when the bundle stores fp16 decoder weights.
     private var packed: MTLBuffer?
+    /// The decoder roles that run at 4 bits; the rest run as int8. For a bundle that stores its decoder matrices already
+    /// quantized this is what the bundle holds, whatever `int4` asked for at init.
+    public private(set) var int4Roles: Set<Role> = []
+    /// How the bundle stores the encoder blocks' matrices: "fp16", "int8", or "mixed" when it holds both.
+    public var encoderWeights: String {
+        let matrices = ["ff1.gu.w", "ff1.down.w", "attn.qkv.w", "attn.o.w", "conv.pw1.w", "conv.pw2.w", "ff2.gu.w", "ff2.down.w"]
+        let types = Set((0..<cfg.encoder.layers).flatMap { layer in matrices.map { model.entries["enc.\(layer).\($0)"]!.dtype } })
+        return types == ["i8"] ? "int8" : types == ["f16"] ? "fp16" : "mixed"
+    }
     private var dec: DecoderRefs!
     private var encRefs: EncoderRefs!
     /// The word timestamp heads and their tokenizer, made the first time timestamps are asked for (Engine+Timestamps.swift).
@@ -297,6 +306,9 @@ public final class Engine {
         } else {
             packed = nil
         }
+
+        // Model.check makes every layer store a role's matrix the same way, so a role is 4-bit in all layers or in none.
+        int4Roles = Set(jobs.filter { loc[$0.name]!.four }.map(\.role))
 
         func mat(_ name: String, _ role: Role) throws -> Mat {
             let (epi, norm): (Epi, Bool) = switch role {

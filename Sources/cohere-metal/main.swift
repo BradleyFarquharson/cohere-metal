@@ -88,7 +88,8 @@ let language: String = (option("--language", in: args) ?? option("-l", in: args)
 let subtitles = args.contains("--srt") ? "srt" : args.contains("--vtt") ? "vtt" : nil
 let timestamps = args.contains("--timestamps") || subtitles != nil
 // COHERE_METAL_INT4: decoder roles kept at 4 bits ("all", the default; "none" for an all-int8 decoder; or a comma list
-// of Engine.Role names). The encoder always runs in fp16.
+// of Engine.Role names). It applies to decoder matrices the bundle stores as fp16; a bundle exported with them already
+// quantized runs them as stored (see Engine.int4Roles).
 let int4: Set<Engine.Role> = {
     let v = ProcessInfo.processInfo.environment["COHERE_METAL_INT4"] ?? "all"
     if v == "all" { return Set(Engine.Role.allCases) }
@@ -216,7 +217,10 @@ do {
         let meta: [String: Any] = [
             "engine": "cohere-metal", "model": engine.model.config.model, "mode": mode.rawValue, "language": language, "timestamps": timestamps,
             "encoder": encoderBackend.rawValue,
-            "int4": int4.count == Engine.Role.allCases.count ? "all" : int4.map(\.rawValue).sorted().joined(separator: ","),
+            // what ran, not what COHERE_METAL_INT4 asked for: a bundle with quantized weights runs them as stored
+            "int4": engine.int4Roles.count == Engine.Role.allCases.count ? "all"
+                : engine.int4Roles.isEmpty ? "none" : engine.int4Roles.map(\.rawValue).sorted().joined(separator: ","),
+            "encoder_weights": engine.encoderWeights,
             "load_s": loadS, "ready_s": readyS, "clips": clips.count, "failed": failed, "audio_s": audioS, "proc_s": procS,
             "chip": chipName(), "macos": ProcessInfo.processInfo.operatingSystemVersionString,
             "timing": "wall clock around Engine.transcribe on 16 kHz samples in memory (features + GPU + detokenize)",

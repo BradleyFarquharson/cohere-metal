@@ -179,8 +179,17 @@ do {
     case "gemmbench":
         // Checks and times the sequence matrix multiply (encoder) for each tile and shape.
         let gpu = try GPU()
-        for M in [65, 138, 397] {
-            for (N, K, epi) in [(2304, 768, Int32(1)), (768, 2304, 4), (2304, 768, 0), (768, 768, 2), (768, 768, 4), (768, 768, 5)] {
+        let quick = args.dropFirst().contains("quick")
+        let m256 = quick ? [608, 4600] : [608, 1200, 4600]
+        for M in m256 {
+            try GemmProbe.run(gpu: gpu, M: M, N: 256, K: 256, epi: 3)
+        }
+        let mEnc = quick ? [38, 75, 269] : [38, 65, 75, 138, 269, 397]
+        let shapes: [(Int, Int, Int32)] = quick
+            ? [(768, 4096, 5), (2304, 768, 1), (768, 2304, 4), (2304, 768, 0), (768, 768, 2), (768, 768, 4), (8192, 768, 0)]
+            : [(768, 4096, 5), (2304, 768, 1), (768, 2304, 4), (2304, 768, 0), (768, 768, 2), (768, 768, 4), (768, 768, 5), (2048, 768, 0), (8192, 768, 0)]
+        for M in mEnc {
+            for (N, K, epi) in shapes {
                 try GemmProbe.run(gpu: gpu, M: M, N: N, K: K, epi: epi)
             }
         }

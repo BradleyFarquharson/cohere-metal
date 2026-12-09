@@ -52,9 +52,12 @@ The CLI reads anything macOS can decode, including wav, m4a, mp3, flac and aiff.
 
 The first run after a build takes a few seconds longer while macOS compiles the kernels for your GPU. After that, loading takes well under a second.
 
-## The 200 MB model
+## Smaller models
 
-There's also a smaller version of the model: a 210 MB file instead of 913 MB, using a quarter of the GPU memory. On clean speech it's as accurate as Cohere's own code; on noisy speech it makes about 1 more error in 1,000 words. It's opt-in; the full model stays the default.
+Two smaller versions of the model are opt-in; the full model stays the default.
+
+- **The 8-bit model** (485 MB) stores the encoder at 8 bits and the decoder at 4. It's as accurate as the full model, uses about half the GPU memory, and keeps word timestamps.
+- **The 200 MB model** (210 MB) stores the encoder at 3 bits. It uses a quarter of the GPU memory. On clean speech it's as accurate as Cohere's own code; on noisy speech it makes about 1 more error in 1,000 words.
 
 LibriSpeech, clean mode, scored the same way as the table above:
 
@@ -62,19 +65,29 @@ LibriSpeech, clean mode, scored the same way as the table above:
 |---|---|---|---|---|
 | Cohere's PyTorch code (bf16) | 912 MB | | 1.83% | 3.46% |
 | cohere-metal, full model | 913 MB | 1,042 MB | 1.82% | 3.45% |
+| **cohere-metal, 8-bit model** | **485 MB** | **589 MB** | **1.82%** | **3.47%** |
 | **cohere-metal, 200 MB model** | **210 MB** | **254 MB** | **1.84%** | 3.56% |
 | **200 MB model with `--beam`** | **210 MB** | **286 MB** | **1.83%** | 3.52% |
 
 - test-other is LibriSpeech's harder set: 2,939 clips, 5.3 hours of noisier, less clear speech.
-- **Speed.** On test-clean the 200 MB model ran at 398x real time and Cohere's PyTorch code at 62x. An 87-second recording takes 172 ms against the full model's 163 ms, about 5% slower. These were measured with other apps running, so treat them as rough.
-- **Load time.** 0.06 s.
+- **Speed.** On test-clean the 8-bit model ran at 431x real time, the full model at 397x, the 200 MB model at 377x and Cohere's PyTorch code at 62x. On an 87-second recording the 8-bit model is about as fast as the full model, and the 200 MB model about 5% slower. These were measured with other apps running, so treat them as rough.
+- **Load time.** 0.07 s for the 8-bit model and 0.06 s for the 200 MB one.
 - `--beam` takes a second look at words the model is unsure of, on about a quarter of clips. It gains a little accuracy and halves the speed (206x on test-clean).
-- Word timestamps need the full model for now.
+- Word timestamps work with the 8-bit model, within 10 ms of the full model's on 2,197 of 2,199 words. The 200 MB model doesn't have them yet.
 - `--beam` works with the full model too: 1.79% on test-clean and 3.42% on test-other, a little better than Cohere's code.
 
-### Build it
+### Build them
 
-You need the full model first (see Quick start). Then:
+The 8-bit model comes from the same export as the full one, with two options:
+
+```bash
+.venv/bin/python tools/export.py --encoder-quant q8 --decoder-quant q4 --out ~/.cache/cohere-metal/nano-q8q4
+COHERE_METAL_DIR=~/.cache/cohere-metal/nano-q8q4 .build/release/cohere-metal transcribe recording.m4a
+```
+
+From Swift, pass its folder: `Engine(folder: URL(fileURLWithPath: path))`. The Neural Engine export works from it too.
+
+For the 200 MB model you need the full model first (see Quick start). Then:
 
 ```bash
 .venv/bin/pip install -r tools/requirements.txt   # adds scipy, if your .venv is older
@@ -86,7 +99,7 @@ The script downloads LibriSpeech dev-clean (337 MB) the first time and takes abo
 
 From Swift, use `CompactEngine(folder:)` in place of `Engine()`. It has the same `transcribe` call, plus `transcribeBeam`.
 
-### How it's made smaller
+### How the 200 MB model is made smaller
 
 - **Encoder at 3 bits.** Each encoder weight matrix is rotated with a Walsh-Hadamard transform, which spreads out the few unusually large weights, then rounded to 3 bits in groups of 64. The rounding uses GPTQ, which makes up for each column's error in the columns still to come, guided by how the encoder's inputs look on real speech.
 - **Unpacked on the fly.** Just before each matrix multiply, a kernel unpacks that matrix into a 12 MB scratch buffer small enough to stay in the chip's cache. The multiply then runs on the same fp16 tensor-op kernels as the full model.
@@ -201,7 +214,8 @@ One row of the CTC head that times words (`aux_ctc.heads.8`, the row for the Gre
 - **Languages.** The export builds prompts for all 14 of the model's languages and `auto` (`--language de`, or `language: "de"` in Swift). Accuracy is measured on English only; German, French and Japanese were spot-checked. Word timestamps split words at spaces, so they work for every language but Chinese and Japanese, which transformers times token by token.
 - **Forced alignment length.** `Engine.align` aligns single clips up to 35 s directly (longer recordings should be split first).
 - **No streaming.** It transcribes whole clips. At these speeds you can re-run on the growing clip if you want live text.
-- **Tested on one Mac**, an M5 Pro. Other Apple Silicon chips that run macOS 26 should work. M5 chips get their own encoder tile sizes, which make long recordings about 10% faster there; other chips keep the original ones.
+- **Measured on an M5 Pro.** Every number in this README comes from one M5 Pro. The encoder's tile sizes are tuned separately for M3 and M4 chips and for M5 chips, each with a small-GPU and a large-GPU table; contributors measured them on an M3 Ultra, M4 Pro, M5 Pro, M5 Max and M5 Ultra. `COHERE_METAL_PROFILE=apple9-compact` (or `apple9-wide`, `apple10-compact`, `apple10-wide`) overrides the detected one.
+- **iPhone and iPad.** The package builds for iOS and iPadOS 26, and a contributor ran it on an iPhone with an A20 Pro. It hasn't been tested on other devices.
 
 ## Layout
 
@@ -212,7 +226,7 @@ Sources/cohere-metal/   the CLI
 tools/export.py         Hugging Face model -> weights.bin + index.json + vocab.json + alignment.json
 tools/reference.py      fp32 PyTorch reference over the exported weights
 tools/export_coreml.py  the optional Neural Engine encoder -> encoder.mlmodelc (see "The Neural Engine encoder")
-tools/build_compact.sh  the 200 MB model (see "The 200 MB model"): calibrate, then tools/export_compact.py;
+tools/build_compact.sh  the 200 MB model (see "Smaller models"): calibrate, then tools/export_compact.py;
                         it runs in CompactEngine.swift + Compact.metal
 bench/                  LibriSpeech download, runners and scoring
 ```

@@ -698,19 +698,19 @@ kernel void gemv_q8(device const char *W [[buffer(0)]],
                     for (int half_ = 0; half_ < (paired ? 2 : 1); ++half_) {
                         const int row = row0 + r + half_ * p.N;
                         const uint4 w = *(device const uint4 *)(W + row * p.K + k);
-                        const float d = (dot(float4(as_type<char4>(w.x)), x0) + dot(float4(as_type<char4>(w.y)), x1)
-                                       + dot(float4(as_type<char4>(w.z)), x2) + dot(float4(as_type<char4>(w.w)), x3)) * rowScale[row];
+                        const float d = dot(float4(as_type<char4>(w.x)), x0) + dot(float4(as_type<char4>(w.y)), x1)
+                                      + dot(float4(as_type<char4>(w.z)), x2) + dot(float4(as_type<char4>(w.w)), x3);
                         if (half_ == 0) acc[r][0] += d; else acc2[r][0] += d;
                     }
                 }
             }
-        } else {
-            float sg_s[GV_ROWS], su_s[GV_ROWS];
             _Pragma("unroll")
             for (int r = 0; r < GV_ROWS; ++r) {
-                sg_s[r] = rowScale[row0 + r];
-                if (paired) su_s[r] = rowScale[row0 + r + p.N];
+                if (row0 + r >= p.N) continue;
+                acc[r][0] *= rowScale[row0 + r];
+                if (paired) acc2[r][0] *= rowScale[row0 + r + p.N];
             }
+        } else {
             for (int k = lane * 16; k < p.K; k += 512) {
                 float4 nw0, nw1, nw2, nw3;
                 if (NORM_) {
@@ -739,14 +739,24 @@ kernel void gemv_q8(device const char *W [[buffer(0)]],
                     _Pragma("unroll")
                     for (int r = 0; r < GV_ROWS; ++r) {
                         const uint4 w = wg[r];
-                        acc[r][v] += (dot(float4(as_type<char4>(w.x)), x0) + dot(float4(as_type<char4>(w.y)), x1)
-                                    + dot(float4(as_type<char4>(w.z)), x2) + dot(float4(as_type<char4>(w.w)), x3)) * sg_s[r];
+                        acc[r][v] += dot(float4(as_type<char4>(w.x)), x0) + dot(float4(as_type<char4>(w.y)), x1)
+                                   + dot(float4(as_type<char4>(w.z)), x2) + dot(float4(as_type<char4>(w.w)), x3);
                         if (paired) {
                             const uint4 w2 = wu[r];
-                            acc2[r][v] += (dot(float4(as_type<char4>(w2.x)), x0) + dot(float4(as_type<char4>(w2.y)), x1)
-                                         + dot(float4(as_type<char4>(w2.z)), x2) + dot(float4(as_type<char4>(w2.w)), x3)) * su_s[r];
+                            acc2[r][v] += dot(float4(as_type<char4>(w2.x)), x0) + dot(float4(as_type<char4>(w2.y)), x1)
+                                        + dot(float4(as_type<char4>(w2.z)), x2) + dot(float4(as_type<char4>(w2.w)), x3);
                         }
                     }
+                }
+            }
+            _Pragma("unroll")
+            for (int r = 0; r < GV_ROWS; ++r) {
+                const float sg_s = rowScale[row0 + r];
+                const float su_s = paired ? rowScale[row0 + r + p.N] : 0.0f;
+                for (int v = 0; v < NV; ++v) {
+                    if (v >= M) break;
+                    acc[r][v] *= sg_s;
+                    if (paired) acc2[r][v] *= su_s;
                 }
             }
         }

@@ -1,10 +1,62 @@
 import Foundation
+#if os(macOS)
+import IOKit
+#endif
 import Metal
+
+/// Hardware tier used to select Apple Silicon GEMM tile sizes and Split-K configurations.
+public enum GPUProfile: String, CaseIterable {
+    case apple9Compact = "apple9-compact"    // M3 / M3 Pro / M4 / M4 Pro / A17 / A18 (<= 24 GPU cores)
+    case apple9Wide = "apple9-wide"          // M3 Max / M3 Ultra / M4 Max (>= 32 GPU cores)
+    case apple10Compact = "apple10-compact"  // M5 / M5 Pro / A19+ (<= 24 GPU cores, GPU Neural Accelerators)
+    case apple10Wide = "apple10-wide"        // M5 Max / M5 Ultra (>= 32 GPU cores, GPU Neural Accelerators)
+
+    public static func detect(device: MTLDevice) -> (profile: GPUProfile, coreCount: Int) {
+        let cores = detectGPUCoreCount(device: device)
+        if let raw = ProcessInfo.processInfo.environment["COHERE_METAL_PROFILE"],
+           let forced = GPUProfile(rawValue: raw.lowercased()) {
+            return (forced, cores)
+        }
+        // MTLGPUFamilyApple10 = 1010 (M5 / A19+ with GPU Neural Accelerators).
+        let isApple10: Bool = {
+            if let fam10 = MTLGPUFamily(rawValue: 1010), device.supportsFamily(fam10) { return true }
+            return device.name.contains("M5")
+        }()
+        let isWide = cores >= 32 || (cores == 0 && (device.name.contains("Max") || device.name.contains("Ultra")))
+        switch (isApple10, isWide) {
+        case (true, true): return (.apple10Wide, cores)
+        case (true, false): return (.apple10Compact, cores)
+        case (false, true): return (.apple9Wide, cores)
+        case (false, false): return (.apple9Compact, cores)
+        }
+    }
+
+    private static func detectGPUCoreCount(device: MTLDevice) -> Int {
+        #if os(macOS)
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("AGXAccelerator"), &iterator) == KERN_SUCCESS else {
+            return 0
+        }
+        defer { IOObjectRelease(iterator) }
+        var service = IOIteratorNext(iterator)
+        while service != 0 {
+            defer { IOObjectRelease(service); service = IOIteratorNext(iterator) }
+            if let prop = IORegistryEntryCreateCFProperty(service, "gpu-core-count" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? NSNumber {
+                let n = prop.intValue
+                if n > 0 { return n }
+            }
+        }
+        #endif
+        return 0
+    }
+}
 
 /// The Metal device, the compiled kernels, and a cache of pipelines keyed by kernel name and function constants.
 public final class GPU {
     public let device: MTLDevice
     public let queue: MTLCommandQueue
+    public let profile: GPUProfile
+    public let gpuCoreCount: Int
     let library: MTLLibrary
     private var pipelines: [String: MTLComputePipelineState] = [:]
 
@@ -16,6 +68,9 @@ public final class GPU {
         }
         self.device = device
         self.queue = queue
+        let detected = GPUProfile.detect(device: device)
+        self.profile = detected.profile
+        self.gpuCoreCount = detected.coreCount
         guard let url = Bundle.module.url(forResource: "Kernels", withExtension: "metal") else {
             throw EngineError.missingKernels
         }

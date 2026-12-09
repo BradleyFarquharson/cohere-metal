@@ -454,6 +454,16 @@ do {
         // Checks and times the sequence matrix multiply (encoder) for each tile and shape.
         // Pass "quick" for representative shapes, "q8" to benchmark native Metal 4 int8 encoder GEMM.
         let gpu = try GPU()
+        if args.dropFirst().contains("residual") {
+            // gemmbench residual: the tiles that add an output element twice under the residual epilogue on this GPU.
+            // None of them may serve a residual multiply (GemmProbe.residualAddsOnce, Engine.gemmTile).
+            for q8 in [false, true] {
+                let bad = try GemmProbe.tiles.filter { try !GemmProbe.residualAddsOnce(gpu: gpu, tile: $0, q8: q8) }
+                print("\(gpu.device.name), \(q8 ? "int8" : "fp16") weights: "
+                      + (bad.isEmpty ? "every tile adds once" : "add twice: " + bad.map { "\($0.0)x\($0.1)/\($0.2)" }.joined(separator: " ")))
+            }
+            break
+        }
         let quick = args.dropFirst().contains("quick")
         let q8 = args.dropFirst().contains("q8")
         if !q8 {

@@ -7,6 +7,20 @@ public final class Engine {
     public enum Mode: String { case verbatim, clean }
     /// Where the encoder runs. The decoder always runs on the GPU.
     public enum EncoderBackend: String { case gpu, neuralEngine = "ane" }
+    /// Convenience decoder weight precision presets for fp16 bundles (pre-quantized bundles use their stored types).
+    public enum DecoderPrecision: String, CaseIterable {
+        case int4      // all decoder roles in 4-bit (fastest, smallest)
+        case balanced  // output head + MLP gate-up in 8-bit, rest in 4-bit
+        case int8      // all decoder roles in 8-bit
+
+        public var int4Roles: Set<Role> {
+            switch self {
+            case .int4: Set(Role.allCases)
+            case .balanced: [.qkv, .selfO, .crossQ, .crossO, .down]
+            case .int8: []
+            }
+        }
+    }
 
     public struct Timing {
         public var mel: Double = 0, encoder: Double = 0, decoder: Double = 0, cpuEncode: Double = 0, tokens = 0, steps = 0
@@ -21,6 +35,7 @@ public final class Engine {
     let gpu: GPU
     public let model: Model
     public var device: MTLDevice { gpu.device }
+    public var gpuProfile: GPUProfile { gpu.profile }
     private let detok: Detokenizer
     /// When set, every operation is timed on the GPU (slower; for finding where the time goes).
     public var profiler: Profiler?
@@ -56,6 +71,11 @@ public final class Engine {
     /// `rows`: rows per simdgroup in a role's matrix-vector product (tuning).
     /// `encoder`: `.neuralEngine` runs the encoder through Core ML (encoder.mlmodelc, from tools/export_coreml.py). It
     /// loads in the background, and clips run on the GPU encoder until it is ready (see waitForNeuralEngine).
+    public convenience init(folder: URL = Model.defaultFolder, decoderPrecision: DecoderPrecision,
+                            encoder: EncoderBackend = .gpu) throws {
+        try self.init(folder: folder, int4: decoderPrecision.int4Roles, encoder: encoder)
+    }
+
     public init(folder: URL = Model.defaultFolder, int4: Set<Role> = Set(Role.allCases), rows: [Role: Int] = [:],
                 encoder: EncoderBackend = .gpu) throws {
         gpu = try GPU()
@@ -372,12 +392,12 @@ public final class Engine {
             let scaleOff = (isQ8 && wt != nil) ? model.offset(wt! + ".s") : -1
             let prefix = isQ8 ? "gemm_q8" : "gemm"
             func makeOp(_ M: Int) throws -> GemmOp {
-                if let sk = Engine.gemmSplitK(M: M, N: N, K: K, epi: epi) {
+                if let sk = Engine.gemmSplitK(profile: gpu.profile, isQ8: isQ8, M: M, N: N, K: K, epi: epi) {
                     let pSplit = try gpu.pipeline("\(prefix)_splitk\(sk.sk)_\(sk.tm)x\(sk.tn)_\(sk.sgs)", ints: [0: epi.rawValue], bools: [1: hasBias])
                     let pRed = try gpu.pipeline("gemm_splitk\(sk.sk)_reduce", ints: [0: epi.rawValue], bools: [1: hasBias, 8: isQ8])
                     return .splitK(split: pSplit, reduce: pRed, tm: sk.tm, tn: sk.tn, sgs: sk.sgs, sk: sk.sk)
                 }
-                let t = Engine.gemmTile(M: M, N: N, K: K, paired: paired)
+                let t = Engine.gemmTile(profile: gpu.profile, isQ8: isQ8, M: M, N: N, K: K, paired: paired)
                 let p = try gpu.pipeline("\(prefix)_\(t.0)x\(t.1)_\(t.2)", ints: [0: epi.rawValue], bools: [1: hasBias])
                 return .single(p, tm: t.0, tn: t.1, sgs: t.2)
             }
@@ -806,39 +826,211 @@ public final class Engine {
 
     private func w(_ name: String) -> (MTLBuffer, Int) { (model.buffer, model.offset(name)) }
 
-    /// Tile for the sequence matrix multiply (rows, columns, simdgroups), tuned on Apple M3 Pro (gemmbench).
-    static func gemmTile(M: Int, N: Int, K: Int, paired: Bool) -> (Int, Int, Int) {
-        switch (N, K, paired) {
-        case (256, 256, false): M <= 2000 ? (16, 32, 4) : (64, 64, 8)
-        case (768, 4096, false): (16, 32, 2)
-        case (2304, 768, true): M <= 110 ? (16, 64, 4) : (16, 128, 4)
-        case (768, 2304, false): (16, 32, 2)
-        case (2304, 768, false): M <= 50 ? (8, 128, 4) : M <= 110 ? (16, 64, 4) : M <= 190 ? (16, 32, 2) : (16, 128, 4)
-        case (768, 768, true): M <= 110 ? (16, 32, 2) : (16, 64, 4)
-        case (768, 768, false): M <= 50 ? (8, 32, 2) : M <= 110 ? (16, 32, 2) : M <= 190 ? (16, 64, 4) : (32, 32, 4)
-        case (2048, 768, false): M <= 80 ? (16, 32, 2) : M <= 160 ? (16, 64, 4) : (32, 32, 4)
-        case (8192, 768, false): M <= 50 ? (8, 64, 2) : M <= 110 ? (16, 32, 1) : (16, 128, 4)
-        default: (16, 32, 2)
+    /// Tile for the sequence matrix multiply (rows, columns, simdgroups), tuned across M3 Ultra, M4 Pro, M5 Pro,
+    /// M5 Max, and M5 Ultra via `gemmbench` (fp16 and native Metal 4 int8).
+    static func gemmTile(profile: GPUProfile = .apple9Compact, isQ8: Bool = false, M: Int, N: Int, K: Int, paired: Bool) -> (Int, Int, Int) {
+        switch profile {
+        case .apple10Wide:
+            if isQ8 {
+                switch (N, K, paired) {
+                case (2304, 768, true):  return M <= 50 ? (32, 16, 4) : M <= 110 ? (32, 16, 4) : (64, 32, 4)
+                case (768, 2304, false): return M <= 110 ? (32, 16, 4) : (32, 32, 4)
+                case (2304, 768, false): return M <= 110 ? (16, 32, 4) : (64, 32, 4)
+                case (768, 768, true):   return M <= 110 ? (32, 16, 4) : (32, 16, 4)
+                case (768, 768, false):  return M <= 110 ? (16, 32, 2) : (32, 16, 4)
+                default: break
+                }
+            }
+            switch (N, K, paired) {
+            case (256, 256, false):  return M <= 2000 ? (16, 32, 4) : (32, 64, 4)
+            case (768, 4096, false): return M <= 110 ? (16, 64, 4) : (32, 32, 4)
+            case (2304, 768, true):  return M <= 50 ? (16, 32, 2) : M <= 110 ? (32, 32, 4) : (64, 64, 8)
+            case (768, 2304, false): return M <= 110 ? (16, 64, 4) : (32, 32, 4)
+            case (2304, 768, false): return M <= 50 ? (16, 32, 2) : M <= 110 ? (32, 32, 4) : (64, 64, 8)
+            case (768, 768, true):   return M <= 110 ? (16, 32, 2) : (32, 32, 4)
+            case (768, 768, false):  return M <= 110 ? (16, 32, 2) : (32, 32, 4)
+            case (2048, 768, false): return M <= 110 ? (32, 32, 4) : (64, 64, 8)
+            case (8192, 768, false): return M <= 50 ? (32, 16, 4) : M <= 110 ? (32, 32, 4) : (64, 128, 4)
+            default: return (16, 32, 2)
+            }
+
+        case .apple10Compact:
+            if isQ8 {
+                switch (N, K, paired) {
+                case (2304, 768, true):  return M <= 50 ? (16, 32, 2) : M <= 110 ? (32, 32, 2) : (16, 128, 4)
+                case (768, 2304, false): return M <= 110 ? (16, 32, 2) : (32, 64, 2)
+                case (2304, 768, false): return M <= 50 ? (16, 32, 4) : (16, 128, 4)
+                case (768, 768, true):   return M <= 50 ? (16, 32, 4) : M <= 110 ? (16, 32, 2) : (32, 64, 2)
+                case (768, 768, false):  return M <= 50 ? (32, 16, 4) : M <= 110 ? (32, 32, 4) : (16, 64, 2)
+                default: break
+                }
+            }
+            switch (N, K, paired) {
+            case (256, 256, false):  return M <= 2000 ? (64, 32, 4) : (16, 64, 2)
+            case (768, 4096, false): return M <= 110 ? (16, 32, 2) : (64, 64, 8)
+            case (2304, 768, true):  return M <= 50 ? (16, 32, 1) : (64, 64, 8)
+            case (768, 2304, false): return M <= 110 ? (32, 32, 4) : (64, 32, 4)
+            case (2304, 768, false): return M <= 50 ? (16, 32, 1) : M <= 110 ? (64, 32, 4) : (32, 128, 4)
+            case (768, 768, true):   return M <= 110 ? (16, 32, 2) : (64, 32, 4)
+            case (768, 768, false):  return M <= 110 ? (16, 32, 2) : (64, 64, 8)
+            case (2048, 768, false): return M <= 110 ? (32, 32, 4) : (64, 64, 8)
+            case (8192, 768, false): return M <= 50 ? (64, 32, 4) : M <= 110 ? (64, 64, 8) : (32, 128, 4)
+            default: return (16, 32, 2)
+            }
+
+        case .apple9Wide:
+            if isQ8 {
+                switch (N, K, paired) {
+                case (2304, 768, true):  return M <= 50 ? (16, 32, 4) : M <= 110 ? (8, 64, 4) : (8, 32, 2)
+                case (768, 2304, false): return M <= 50 ? (16, 32, 4) : M <= 110 ? (8, 32, 2) : (16, 32, 4)
+                case (2304, 768, false): return M <= 110 ? (16, 32, 4) : (16, 64, 4)
+                case (768, 768, true):   return M <= 110 ? (8, 32, 2) : (16, 32, 4)
+                case (768, 768, false):  return M <= 50 ? (16, 32, 4) : M <= 110 ? (8, 32, 2) : (16, 32, 4)
+                default: break
+                }
+            }
+            switch (N, K, paired) {
+            case (256, 256, false):  return M <= 2000 ? (16, 32, 4) : (16, 64, 4)
+            case (768, 4096, false): return M <= 50 ? (16, 32, 4) : M <= 110 ? (8, 32, 2) : (16, 32, 4)
+            case (2304, 768, true):  return M <= 50 ? (16, 32, 4) : M <= 110 ? (8, 32, 2) : (8, 32, 2)
+            case (768, 2304, false): return M <= 50 ? (16, 32, 4) : M <= 110 ? (8, 32, 2) : (16, 32, 4)
+            case (2304, 768, false): return M <= 50 ? (16, 32, 4) : M <= 110 ? (8, 64, 4) : (16, 64, 2)
+            case (768, 768, true):   return M <= 50 ? (16, 32, 4) : M <= 110 ? (8, 32, 2) : (16, 32, 4)
+            case (768, 768, false):  return M <= 50 ? (16, 32, 4) : M <= 110 ? (8, 32, 2) : (16, 32, 4)
+            case (2048, 768, false): return M <= 110 ? (8, 64, 4) : (16, 64, 4)
+            case (8192, 768, false): return M <= 50 ? (16, 32, 2) : (16, 32, 2)
+            default: return (16, 32, 2)
+            }
+
+        case .apple9Compact:
+            switch (N, K, paired) {
+            case (256, 256, false):  return M <= 2000 ? (32, 64, 2) : (64, 64, 8)
+            case (768, 4096, false): return (16, 64, 4)
+            case (2304, 768, true):  return (16, 32, 2)
+            case (768, 2304, false): return M <= 50 ? (8, 64, 4) : (16, 32, 2)
+            case (2304, 768, false): return (16, 32, 2)
+            case (768, 768, true):   return M <= 50 ? (8, 64, 4) : M <= 110 ? (16, 32, 2) : (16, 64, 4)
+            case (768, 768, false):  return M <= 50 ? (8, 32, 2) : M <= 110 ? (16, 32, 2) : (16, 64, 4)
+            case (2048, 768, false): return M <= 80 ? (16, 32, 2) : M <= 160 ? (16, 64, 4) : (32, 32, 4)
+            case (8192, 768, false): return M <= 50 ? (8, 64, 2) : (16, 32, 1)
+            default: return (16, 32, 2)
+            }
         }
     }
 
     /// Split-K configuration when splitting K beats single-pass GEMM (uses dead `sub0` scratch; never for crossKV).
-    private static func gemmSplitK(M: Int, N: Int, K: Int, epi: Epi) -> (tm: Int, tn: Int, sgs: Int, sk: Int)? {
-        switch (N, K, epi) {
-        case (768, 4096, .float):
-            if M <= 50 { return (16, 32, 2, 4) }
-            if M <= 110 { return (16, 64, 4, 2) }
-            if M <= 190 { return (16, 32, 1, 4) }
-            return nil
-        case (768, 2304, .residual):
-            if M <= 160 { return (16, 32, 2, 4) }
-            return nil
-        case (768, 768, .glu):
-            if M <= 50 { return (8, 64, 2, 4) }
-            if M <= 110 { return (16, 64, 4, 2) }
-            return nil
-        default:
-            return nil
+    private static func gemmSplitK(profile: GPUProfile, isQ8: Bool, M: Int, N: Int, K: Int, epi: Epi) -> (tm: Int, tn: Int, sgs: Int, sk: Int)? {
+        switch profile {
+        case .apple10Wide:
+            switch (N, K, epi) {
+            case (768, 4096, .float):
+                if M <= 110 { return (16, 32, 2, 4) }
+                if M <= 450 { return (16, 64, 2, 4) }
+                return nil
+            case (2304, 768, .swiglu):
+                if isQ8 {
+                    if M <= 50 { return (8, 32, 2, 2) }
+                    return nil
+                } else {
+                    if M <= 50 { return (16, 64, 4, 4) }
+                    if M <= 110 { return (32, 32, 2, 2) }
+                    return nil
+                }
+            case (768, 2304, .residual):
+                if M <= 50 { return (8, 32, 2, 2) }
+                if M <= 110 { return (16, 32, 2, 4) }
+                if M <= 450 { return isQ8 ? (16, 64, 4, 2) : (16, 64, 2, 4) }
+                return nil
+            case (2304, 768, .store):
+                if isQ8 && M <= 50 { return (8, 32, 2, 2) }
+                return nil
+            case (768, 768, .glu):
+                if M <= 50 { return (8, 32, 2, 2) }
+                if M <= 110 { return (16, 32, 2, 4) }
+                if !isQ8 && M <= 450 { return (16, 64, 4, 2) }
+                return nil
+            case (768, 768, .residual):
+                if M <= 50 { return (16, 64, 4, 4) }
+                if M <= 110 { return (16, 32, 2, 4) }
+                return nil
+            default:
+                return nil
+            }
+
+        case .apple10Compact:
+            switch (N, K, epi) {
+            case (768, 4096, .float):
+                if M <= 50 { return (16, 32, 1, 4) }
+                if M <= 110 { return (16, 64, 2, 4) }
+                return nil
+            case (768, 2304, .residual):
+                if M <= 50 { return isQ8 ? (8, 32, 2, 2) : (16, 64, 2, 4) }
+                if M <= 110 { return (16, 64, 2, 4) }
+                return nil
+            case (768, 768, .glu):
+                if !isQ8 && M <= 50 { return (8, 32, 2, 2) }
+                if M <= 110 { return isQ8 ? (16, 64, 4, 2) : (32, 32, 2, 2) }
+                return nil
+            case (768, 768, .residual):
+                if M <= 50 { return (16, 32, 2, 4) }
+                if M <= 110 { return isQ8 ? (16, 64, 4, 2) : (16, 32, 2, 2) }
+                return nil
+            default:
+                return nil
+            }
+
+        case .apple9Wide:
+            switch (N, K, epi) {
+            case (768, 4096, .float):
+                if M <= 50 { return (16, 32, 2, 4) }
+                if M <= 110 { return (8, 32, 2, 4) }
+                if M <= 450 { return (16, 32, 2, 2) }
+                return nil
+            case (2304, 768, .swiglu):
+                if M <= 50 { return isQ8 ? (8, 32, 2, 2) : (16, 64, 4, 4) }
+                return nil
+            case (768, 2304, .residual):
+                if M <= 110 { return (8, 32, 2, 4) }
+                if M <= 450 { return (16, 32, 2, 2) }
+                return nil
+            case (2304, 768, .store):
+                if M <= 50 { return (16, 32, 2, 4) }
+                return nil
+            case (768, 768, .glu):
+                if M <= 50 { return isQ8 ? (16, 64, 4, 4) : (16, 32, 1, 4) }
+                if M <= 110 { return (8, 32, 2, 4) }
+                return nil
+            case (768, 768, .residual):
+                if M <= 110 { return (8, 32, 2, 4) }
+                return nil
+            default:
+                return nil
+            }
+
+        case .apple9Compact:
+            switch (N, K, epi) {
+            case (768, 4096, .float):
+                if M <= 50 { return (16, 64, 4, 4) }
+                if M <= 450 { return (16, 32, 2, 4) }
+                return nil
+            case (2304, 768, .swiglu):
+                if M <= 50 { return isQ8 ? (8, 32, 2, 2) : (8, 64, 2, 4) }
+                return nil
+            case (768, 2304, .residual):
+                if M <= 50 { return (8, 32, 2, 4) }
+                if M <= 110 { return (16, 32, 2, 4) }
+                if M <= 450 { return (16, 32, 2, 2) }
+                return nil
+            case (768, 768, .glu):
+                if M <= 50 { return (8, 32, 2, 4) }
+                if M <= 110 { return isQ8 ? (16, 32, 2, 4) : (16, 32, 2, 2) }
+                return nil
+            case (768, 768, .residual):
+                if M <= 50 { return (8, 32, 2, 4) }
+                return nil
+            default:
+                return nil
+            }
         }
     }
 
@@ -1246,18 +1438,19 @@ public final class Engine {
         for shape in shapes {
             let prefix = shape.q8 ? "gemm_q8" : "gemm"
             for M in [38, 75, 138, 400, 4600] {
-                if let sk = Engine.gemmSplitK(M: M, N: shape.N, K: shape.K, epi: shape.epi) {
+                if let sk = Engine.gemmSplitK(profile: gpu.profile, isQ8: shape.q8, M: M, N: shape.N, K: shape.K, epi: shape.epi) {
                     _ = try gpu.pipeline("\(prefix)_splitk\(sk.sk)_\(sk.tm)x\(sk.tn)_\(sk.sgs)", ints: [0: shape.epi.rawValue], bools: [1: shape.bias])
                     _ = try gpu.pipeline("gemm_splitk\(sk.sk)_reduce", ints: [0: shape.epi.rawValue], bools: [1: shape.bias, 8: shape.q8])
                 } else {
-                    let (tm, tn, sgs) = Engine.gemmTile(M: M, N: shape.N, K: shape.K, paired: shape.epi == .swiglu || shape.epi == .glu)
+                    let (tm, tn, sgs) = Engine.gemmTile(profile: gpu.profile, isQ8: shape.q8, M: M, N: shape.N, K: shape.K, paired: shape.epi == .swiglu || shape.epi == .glu)
                     _ = try gpu.pipeline("\(prefix)_\(tm)x\(tn)_\(sgs)", ints: [0: shape.epi.rawValue], bools: [1: shape.bias])
                 }
             }
         }
         for name in ["rmsnorm_rows", "qk_norm_rope96", "attn_enc", "dwconv_silu", "sub_conv0", "sub_dw",
                      "mel_frames", "mel_stats", "cross_kv_norm_transpose", "quantize_rows", "quantize_rows_q4",
-                     "dec_prep", "dec_self_attn", "dec_self_attn_one", "dec_cross_attn", "dec_next", "dec_embed"] {
+                     "dec_prep", "dec_self_attn", "dec_self_attn_one",
+                     "dec_cross_attn", "dec_next", "dec_embed"] {
             _ = try gpu.pipeline(name)
         }
     }

@@ -74,10 +74,16 @@ public final class GPU {
         guard let url = Bundle.module.url(forResource: "Kernels", withExtension: "metal") else {
             throw EngineError.missingKernels
         }
+        library = try device.makeLibrary(source: String(contentsOf: url, encoding: .utf8), options: Self.metal4Options())
+    }
+
+    /// Compile options for the kernels, which use Metal 4's tensor ops.
+    static func metal4Options() throws -> MTLCompileOptions {
+        guard #available(macOS 26, iOS 26, *) else { throw EngineError.needsMacOS26 }
         let options = MTLCompileOptions()
         options.languageVersion = .version4_0
         options.mathMode = .fast
-        library = try device.makeLibrary(source: String(contentsOf: url, encoding: .utf8), options: options)
+        return options
     }
 
     /// A pipeline for `name`, specialised by integer and boolean function constants (index -> value).

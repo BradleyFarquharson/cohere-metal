@@ -141,6 +141,8 @@ let (raw, _) = try engine.transcribe(samples, mode: .verbatim)
 
 An `Engine` handles one transcription at a time. Make one when your app starts and keep it.
 
+The package builds for macOS 15 and iOS 18, so an app that still supports those can depend on it. There, `Engine()` throws `EngineError.needsMacOS26`, and the app can fall back to another engine.
+
 For Swift Concurrency apps, `CohereTranscriber` wraps `Engine` in an actor with serialized GPU access, automatic keep-warm while speaking, and explicit `unload()` / `load()` memory management:
 
 ```swift

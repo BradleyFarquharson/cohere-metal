@@ -123,10 +123,7 @@ public final class CompactEngine {
         guard let url = Bundle.module.url(forResource: "Compact", withExtension: "metal") else {
             throw EngineError.missingKernels
         }
-        let opts = MTLCompileOptions()
-        opts.languageVersion = .version4_0
-        opts.mathMode = .fast
-        let lib = try dev.makeLibrary(source: String(contentsOf: url, encoding: .utf8), options: opts)
+        let lib = try dev.makeLibrary(source: String(contentsOf: url, encoding: .utf8), options: GPU.metal4Options())
         compactLib = lib
 
         func cPipe(_ name: String, epi: Int32 = 0, hasBias: Bool = false, norm: Bool = false, skipInv: Bool = false) throws -> MTLComputePipelineState {

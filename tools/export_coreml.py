@@ -4,6 +4,10 @@ encoder.mlmodelc the engine loads (both in ~/.cache/cohere-metal/nano, or $COHER
     export_coreml.py [--fp16] [B...]         every bucket, or only the ones listed; --fp16 keeps fp16 weights
     export_coreml.py --check <16 kHz wav>    the clip's output vs the fp32 reference encoder, on the Neural Engine
 
+Needs tools/requirements-coreml.txt (coremltools 9.0 on top of requirements.txt) and Xcode, for xcrun coremlcompiler.
+The full export takes about 17 minutes on an M5 Pro and leaves encoder.mlpackage (366 MB) and encoder.mlmodelc
+(367 MB); only the .mlmodelc is read at runtime. It needs about 2 GB of free disk while it runs.
+
 Reads the weights export.py wrote. The model is one multifunction package: a function "b<B>" for each padded mel
 length B in BUCKETS, all sharing one copy of the weights, stored as INT8 per output channel. Each function takes the
 Metal engine's raw log-mel frames padded to B and does everything from the normalisation to the encoder's output

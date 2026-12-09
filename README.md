@@ -1,6 +1,6 @@
 # cohere-metal
 
-[Cohere Transcribe 2.0 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) running on your Mac's GPU, on hand-written Metal kernels. There's no PyTorch, Core ML or MLX at runtime. It's Swift, about 1,000 lines of Metal, and one weights file.
+[Cohere Transcribe 2.0 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) running on your Mac's GPU, on hand-written Metal kernels. There's no PyTorch, Core ML or MLX at runtime, unless you opt in to the [Neural Engine encoder](#the-neural-engine-encoder). It's Swift, about 1,000 lines of Metal, and one weights file.
 
 On an M5 Pro it transcribes LibriSpeech test-clean at **397x real time** with a **1.77% word error rate**. That's the same accuracy as Cohere's own PyTorch code, and **5.9x faster**. A typical 6-second sentence comes back in about **15 ms**.
 
@@ -85,6 +85,30 @@ The model has two halves: an encoder that reads the whole clip at once, and a de
 
 Apple GPUs lower their clocks after a few seconds of idle. The first clip after a pause can take 47 to 180 ms instead of 15 ms (`cohere-metal idlebench`). For dictation, transcribe one second of silence every 200 ms while the person is speaking. That keeps the clocks up, so the real transcription is fast when they stop talking (19 to 24 ms in the same test).
 
+## The Neural Engine encoder
+
+The encoder can run on the Neural Engine instead of the GPU, through Core ML. The decoder stays on the GPU. This is opt-in, and the GPU stays the default, because on an M5 Pro the Neural Engine is a little slower:
+
+- **Same accuracy.** On LibriSpeech test-clean it scores 1.83% against the GPU's 1.82%, and writes the same text on 2,561 of the 2,620 clips. The rest are close calls between two words that tip the other way.
+- **About 20% slower overall.** LibriSpeech runs at about 80% of the GPU's speed, and a 10-second clip takes about 32 ms instead of 25 ms.
+- **The same or a little faster on long recordings.** Audio over 35 s is cut into chunks, and the Neural Engine encodes the next chunk while the GPU decodes this one. An 87-second recording takes about 160 ms instead of 170 ms.
+- **Less power.** The GPU and Neural Engine together used about 25% less energy per hour of audio. That's small in absolute terms: about 0.05 Wh per hour of audio either way.
+- **A slow first start.** The first time a Mac loads the model, macOS compiles it for the Neural Engine, which takes a few minutes (3 to 6 in our tests). The GPU encoder transcribes in the meantime, so nothing waits. macOS keeps the compiled model, and later starts take a few seconds, but it may drop it when memory runs short.
+
+Export the Core ML model once, after the main export. It takes about 17 minutes on an M5 Pro and writes 730 MB to `~/.cache/cohere-metal/nano` (a 366 MB package and the 367 MB compiled copy the engine reads). It needs coremltools 9.0, on top of the main export's requirements.
+
+```bash
+.venv/bin/pip install -r tools/requirements-coreml.txt
+.venv/bin/python tools/export_coreml.py
+```
+
+Then turn it on with `COHERE_METAL_ENCODER=ane` in the CLI, or from Swift:
+
+```swift
+let engine = try Engine(encoder: .neuralEngine)   // loads encoder.mlmodelc in the background
+try engine.waitForNeuralEngine()                  // optional: block until it's ready (clips use the GPU until then)
+```
+
 ## Checking it's the same model
 
 `tools/reference.py check <wav>` runs a plain fp32 PyTorch forward pass over the exported weights and compares its tokens with Cohere's own implementation. The LibriSpeech table above compares the finished engine with Cohere's code on 2,620 clips.
@@ -103,6 +127,7 @@ Sources/CohereMetal/    the engine: Engine.swift (the passes), Kernels.metal (ev
 Sources/cohere-metal/   the CLI
 tools/export.py         Hugging Face model -> weights.bin + index.json + vocab.json
 tools/reference.py      fp32 PyTorch reference over the exported weights
+tools/export_coreml.py  the optional Neural Engine encoder -> encoder.mlmodelc (see "The Neural Engine encoder")
 bench/                  LibriSpeech download, runners and scoring
 ```
 

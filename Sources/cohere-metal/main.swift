@@ -112,7 +112,7 @@ do {
             let (text, t) = try engine.transcribe(audio, mode: mode)
             print(files.count > 1 ? "\(path): \(text)" : text)
             if args.contains("--timing") {
-                fail0(String(format: "  %.1f s of audio in %.1f ms (encoder GPU %.1f, decoder %.1f; %d tokens)",
+                fail0(String(format: "  %.1f s of audio in %.1f ms (encoder %.1f, decoder %.1f; %d tokens)",
                              Double(audio.count) / 16000, t.total * 1000, t.encoder * 1000, t.decoder * 1000, t.tokens))
             }
         }
@@ -125,19 +125,13 @@ do {
         _ = try engine.transcribe(audio)
         var totals: [Double] = []
         var last = Engine.Timing()
-        var stages: [String: [Double]] = [:]
         for _ in 0..<n {
             let (_, t) = try engine.transcribe(audio)
             totals.append(t.total)
             last = t
-            for (k, v) in t.stages { stages[k, default: []].append(v) }
         }
         totals.sort()
-        for k in stages.keys.sorted() {
-            let v = stages[k]!.sorted()
-            print(String(format: "  %-18@ p50 %.3f ms, min %.3f ms", k as NSString, v[v.count / 2] * 1000, v[0] * 1000))
-        }
-        print(String(format: "%.1f s of audio: p50 %.2f ms, min %.2f ms (encoder GPU %.2f, decoder %.2f; %d tokens, %d steps)",
+        print(String(format: "%.1f s of audio: p50 %.2f ms, min %.2f ms (encoder %.2f, decoder %.2f; %d tokens, %d steps)",
                      Double(audio.count) / 16000, totals[n / 2] * 1000, totals[0] * 1000, last.encoder * 1000,
                      last.decoder * 1000, last.tokens, last.steps))
 
@@ -204,8 +198,17 @@ do {
     case "gemmbench":
         // Checks and times the sequence matrix multiply (encoder) for each tile and shape.
         let gpu = try GPU()
-        for M in [65, 138, 397] {
-            for (N, K, epi) in [(2304, 768, Int32(1)), (768, 2304, 4), (2304, 768, 0), (768, 768, 2), (768, 768, 4), (768, 768, 5)] {
+        let quick = args.dropFirst().contains("quick")
+        let m256 = quick ? [608, 4600] : [608, 1200, 4600]
+        for M in m256 {
+            try GemmProbe.run(gpu: gpu, M: M, N: 256, K: 256, epi: 3)
+        }
+        let mEnc = quick ? [38, 75, 269] : [38, 65, 75, 138, 269, 397]
+        let shapes: [(Int, Int, Int32)] = quick
+            ? [(768, 4096, 5), (2304, 768, 1), (768, 2304, 4), (2304, 768, 0), (768, 768, 2), (768, 768, 4), (8192, 768, 0)]
+            : [(768, 4096, 5), (2304, 768, 1), (768, 2304, 4), (2304, 768, 0), (768, 768, 2), (768, 768, 4), (768, 768, 5), (2048, 768, 0), (8192, 768, 0)]
+        for M in mEnc {
+            for (N, K, epi) in shapes {
                 try GemmProbe.run(gpu: gpu, M: M, N: N, K: K, epi: epi)
             }
         }

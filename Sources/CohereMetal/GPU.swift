@@ -7,7 +7,6 @@ public final class GPU {
     public let queue: MTLCommandQueue
     let library: MTLLibrary
     private var pipelines: [String: MTLComputePipelineState] = [:]
-    private let lock = NSLock()  // the Neural Engine path makes mel on a second thread
 
     public init() throws {
         // The kernels use Metal 4's tensor ops (MetalPerformancePrimitives).
@@ -30,7 +29,6 @@ public final class GPU {
     func pipeline(_ name: String, ints: [Int: Int32] = [:], bools: [Int: Bool] = [:]) throws -> MTLComputePipelineState {
         let key = name + ints.sorted { $0.key < $1.key }.map { "|i\($0.key)=\($0.value)" }.joined()
             + bools.sorted { $0.key < $1.key }.map { "|b\($0.key)=\($0.value)" }.joined()
-        lock.lock(); defer { lock.unlock() }
         if let cached = pipelines[key] { return cached }
         let constants = MTLFunctionConstantValues()
         for (index, value) in ints {

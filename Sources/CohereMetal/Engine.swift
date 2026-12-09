@@ -48,6 +48,8 @@ public final class Engine {
     private var packed: MTLBuffer!
     private var dec: DecoderRefs!
     private var encRefs: EncoderRefs!
+    /// The word timestamp heads and their tokenizer, made the first time timestamps are asked for (Engine+Timestamps.swift).
+    var alignment: (heads: AlignmentHeads, tokenizer: AlignmentTokenizer)?
 
     /// `int4`: decoder roles stored at 4 bits; the rest are int8. All 4-bit scores the same as fp16 (see README, Accuracy)
     /// and reads 37% fewer bytes per token than int8.
@@ -443,13 +445,13 @@ public final class Engine {
     private static let oneSecondOfSilence = [Float](repeating: 0, count: 16000)
 
     /// Chunk texts join with a space, except in languages written without spaces between words.
-    private static func separator(_ language: String) -> String { language == "zh" || language == "ja" ? "" : " " }
+    static func separator(_ language: String) -> String { language == "zh" || language == "ja" ? "" : " " }
 
-    private static let silencePeakThreshold: Float = 1e-3  // -60 dBFS
+    static let silencePeakThreshold: Float = 1e-3  // -60 dBFS
     private static let minRecoverySplitSamples = 4 * 16000
     private static let maxRecoveryDepth = 2
 
-    private static func peakAmplitude(_ samples: ArraySlice<Float>) -> Float {
+    static func peakAmplitude(_ samples: ArraySlice<Float>) -> Float {
         guard !samples.isEmpty else { return 0 }
         var peak: Float = 0
         samples.withUnsafeBufferPointer { buf in
@@ -493,7 +495,7 @@ public final class Engine {
     }
 
     /// Finds the lowest-energy cut point near the midpoint of `chunk` for loop/cap recovery.
-    private static func quietMidpoint(_ chunk: ArraySlice<Float>, win: Int) -> Int {
+    static func quietMidpoint(_ chunk: ArraySlice<Float>, win: Int) -> Int {
         let base = chunk.startIndex, count = chunk.count
         let mid = base + count / 2
         let halfSearch = min(count / 4, 2 * 16000)
@@ -522,7 +524,7 @@ public final class Engine {
         return (text, t)
     }
 
-    private func needsRecovery(_ chunk: ArraySlice<Float>, text: String, hitCap: Bool, depth: Int) -> Bool {
+    func needsRecovery(_ chunk: ArraySlice<Float>, text: String, hitCap: Bool, depth: Int) -> Bool {
         (hitCap || (!text.isEmpty && Self.hasLoop(text))) && depth < Self.maxRecoveryDepth
             && chunk.count >= 2 * Self.minRecoverySplitSamples
     }
@@ -582,11 +584,14 @@ public final class Engine {
     }
 
     /// One chunk's text, its timing, and whether the decoder ran to its length cap without an end token.
-    private func transcribeChunk(_ audio: ArraySlice<Float>, mode: Mode, language: String) throws -> (String, Timing, Bool) {
+    /// `heads`: also run the word timestamp heads on this chunk's encoder pass (their outputs are read after it returns).
+    /// They read encoder blocks 8 and 18, which only the GPU encoder has, so a chunk with heads always encodes on the GPU.
+    func transcribeChunk(_ audio: ArraySlice<Float>, mode: Mode, language: String, heads: AlignmentHeads? = nil) throws
+        -> (String, Timing, Bool) {
         var timing = Timing()
         let (T, T1, T2, T3) = frames(audio.count)
         guard T >= 2 else { return ("", timing, false) }
-        if neural?.bucket(for: T) != nil {
+        if heads == nil, neural?.bucket(for: T) != nil {
             // mel on the GPU, the encoder on the Neural Engine, then back to the GPU for everything after
             let slot = slots[0]
             let t0 = Date()
@@ -607,7 +612,8 @@ public final class Engine {
         let t1 = Date()
         let d = try decode(T3: T3, cross: enc, mode: mode, language: language) { pass in
             encodeMel(pass, samples: audio.count, T: T, audio: audioBuf, mel: melBuf, stats: melStats)
-            encodeEncoder(pass, T: T, T1: T1, T2: T2, T3: T3)
+            encodeEncoder(pass, T: T, T1: T1, T2: T2, T3: T3, heads: heads)
+            heads?.encode(pass, T: T, T3: T3, mel: melBuf, melStats: melStats)
         }
         timing.encoder = d.cb.gpuEndTime - d.cb.gpuStartTime  // GPU time of the encoder
         timing.decoder = Date().timeIntervalSince(t1) - timing.encoder
@@ -962,7 +968,7 @@ public final class Engine {
     }
 
     /// The encoder on the GPU: melBuf and melStats in, `enc` out.
-    private func encodeEncoder(_ pass: Pass, T: Int, T1: Int, T2: Int, T3: Int) {
+    private func encodeEncoder(_ pass: Pass, T: Int, T1: Int, T2: Int, T3: Int, heads: AlignmentHeads? = nil) {
         let c = cfg.encoder, D = c.dim, F = c.ffn
         // subsampler
         var e = pass.begin("sub_conv0")
@@ -994,7 +1000,7 @@ public final class Engine {
         gemm(pass, "gemm float 768x4096", x: (sub2p, 0), mat: encRefs.subOut, out: (x, 0), M: T3, N: D, K: 4096)
 
         var tBytes = Int32(T3)
-        for l in encRefs.layers {
+        for (i, l) in encRefs.layers.enumerated() {
             // feed-forward 1 (half step)
             rmsnorm(pass, x: x, wOff: l.normFF1, y: xn, rows: T3, D: D, eps: c.eps)
             gemm(pass, "gemm swiglu 2304x768", x: (xn, 0), mat: l.ff1Gu, out: (h, 0), M: T3, N: F, K: D)
@@ -1027,6 +1033,7 @@ public final class Engine {
             rmsnorm(pass, x: x, wOff: l.normFF2, y: xn, rows: T3, D: D, eps: c.eps)
             gemm(pass, "gemm swiglu 2304x768", x: (xn, 0), mat: l.ff2Gu, out: (h, 0), M: T3, N: F, K: D)
             gemm(pass, "gemm residual 768x2304", x: (h, 0), mat: l.ff2Down, out: (x, 0), M: T3, N: D, K: F, scale: 0.5)
+            heads?.capture(pass, layer: i, x: x, rows: T3)
         }
         rmsnorm(pass, x: x, wOff: encRefs.encOutNorm, y: enc, rows: T3, D: D, eps: c.eps)
     }

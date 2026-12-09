@@ -4,7 +4,7 @@ import PackageDescription
 
 let package = Package(
     name: "cohere-metal",
-    platforms: [.macOS("26.0")],
+    platforms: [.macOS("26.0"), .iOS("26.0")],
     products: [
         .library(name: "CohereMetal", targets: ["CohereMetal"]),
         .executable(name: "cohere-metal", targets: ["cohere-metal"]),
@@ -12,11 +12,10 @@ let package = Package(
     targets: [
         .target(
             name: "CohereMetal",
-            resources: [.copy("Kernels.metal"), .copy("Alignment.metal"), .copy("Compact.metal")],
-            // Bounds checks off in the hot loops that fill GPU buffers; the kernels themselves are compiled at runtime.
-            swiftSettings: [.unsafeFlags(["-Ounchecked"])]
+            resources: [.copy("Kernels.metal"), .copy("Alignment.metal"), .copy("Compact.metal")]
         ),
         .executableTarget(name: "cohere-metal", dependencies: ["CohereMetal"]),
+        .testTarget(name: "CohereMetalTests", dependencies: ["CohereMetal"]),
     ],
     swiftLanguageModes: [.v5]
 )

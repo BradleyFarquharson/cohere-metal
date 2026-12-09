@@ -39,7 +39,7 @@ You need macOS 26 or later on Apple Silicon, and Xcode 26 or later (it was built
 ```bash
 git clone https://github.com/BradleyFarquharson/cohere-metal && cd cohere-metal
 
-# 1. Export the model once (downloads about 0.9 GB from Hugging Face and writes 845 MB to ~/.cache/cohere-metal/nano)
+# 1. Export the model once (downloads about 0.9 GB from Hugging Face and writes 871 MB to ~/.cache/cohere-metal/nano)
 python3 -m venv .venv && .venv/bin/pip install -r tools/requirements.txt
 .venv/bin/python tools/export.py
 
@@ -68,6 +68,28 @@ let (raw, _) = try engine.transcribe(samples, mode: .verbatim)
 
 An `Engine` handles one transcription at a time. Make one when your app starts and keep it.
 
+## Word timestamps
+
+The model times every word itself, at 10 ms resolution, with two small heads on the encoder: a CTC head that finds each word, and a boundary head that places its start and end. They read the same encoder pass that transcribes, so there's no second model and no second pass.
+
+```bash
+.build/release/cohere-metal transcribe --timestamps meeting.m4a   # JSON: {"text", "words": [{"text", "start", "end"}, ...]}
+.build/release/cohere-metal transcribe --srt meeting.m4a          # or --vtt: subtitles from the word times
+```
+
+```swift
+let result = try engine.transcribe(samples, timestamps: true)
+for word in result.words { print(word.text, word.start, word.end) }  // seconds from the start of the audio
+```
+
+The times match Cohere's own code (transformers' `align_word_timestamps`), in fp32. On 52 LibriSpeech clips (2,198 words, from 2 s to 107 s, three of them long enough to be split into chunks), the engine's starts and ends differ from transformers' by **0.02 ms on average**: 4,366 of 4,372 land on the very same 10 ms frame, and the other six are one or two frames away. (The comparison pairs the words both transcripts share; 45 of the 52 transcripts are word for word the same, and the rest differ by a word or so, as fp16 and fp32 can.) The engine ports transformers' alignment step by step, and each step gives the Python's answers exactly: the heads' tokenizer on 157,368 words, torchaudio's forced alignment and the boundary placement on 2,000 random cases each, ties included. Words made only of punctuation get no time, as in transformers.
+
+Timing every word costs **about 5% more time** (4 to 6% across five paired runs, each clip timed with and without in turn): 341x real time becomes 322x on LibriSpeech test-clean. The heads add about 2 ms of GPU time to a 35 s chunk (3%), and aligning the words takes about 0.4 ms of CPU per clip. With timestamps off the engine does no extra work, and the transcripts are identical either way (all 2,620 clips).
+
+To reproduce: `bench/timestamps_ref.py` writes transformers' times for the test clips, `cohere-metal eval --manifest bench/data/ts-manifest.jsonl --out t.jsonl --timestamps` writes the engine's, `bench/timestamps_score.py` compares them, and `cohere-metal tsbench --manifest bench/data/manifest.jsonl` measures the cost.
+
+The timestamps need a bundle exported by this version of `tools/export.py`, which adds the heads at the end of `weights.bin`. Older bundles still transcribe; asking them for timestamps says to export again.
+
 ## How it gets its speed
 
 The model has two halves: an encoder that reads the whole clip at once, and a decoder that writes the text one token at a time.
@@ -91,17 +113,18 @@ Apple GPUs lower their clocks after a few seconds of idle. The first clip after 
 
 ## Limits
 
-- **English only.** The export builds English prompts. The model supports 14 languages, but the others are untested here.
-- **No word timestamps.** The model can produce them, but this engine leaves those heads out.
+- **English only.** The export builds English prompts. The model supports 14 languages, but the others are untested here. Word timestamps split words at spaces; Chinese and Japanese, which transformers times token by token, would need that added.
+- **Timestamps for its own transcripts only.** The model can also time a transcript you already have (forced alignment); the engine doesn't offer that yet.
 - **No streaming.** It transcribes whole clips. At these speeds you can re-run on the growing clip if you want live text.
 - **Tested on one Mac**, an M5 Pro. Other Apple Silicon chips that run macOS 26 should work, but the kernel tile sizes were tuned on this one.
 
 ## Layout
 
 ```
-Sources/CohereMetal/    the engine: Engine.swift (the passes), Kernels.metal (every GPU kernel), Model.swift (weights)
+Sources/CohereMetal/    the engine: Engine.swift (the passes), Kernels.metal (every GPU kernel), Model.swift (weights);
+                        word timestamps in AlignmentHeads.swift + Alignment.metal (GPU) and WordTimes.swift (CPU)
 Sources/cohere-metal/   the CLI
-tools/export.py         Hugging Face model -> weights.bin + index.json + vocab.json
+tools/export.py         Hugging Face model -> weights.bin + index.json + vocab.json + alignment.json
 tools/reference.py      fp32 PyTorch reference over the exported weights
 bench/                  LibriSpeech download, runners and scoring
 ```

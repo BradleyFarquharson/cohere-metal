@@ -5,14 +5,17 @@ import Foundation
 let usage = """
 cohere-metal: Cohere Transcribe 2.0 Nano on the Mac's GPU.
 
-  cohere-metal transcribe [--verbatim] [--timing] <audio>...
+  cohere-metal transcribe [--verbatim] [--timing] [--timestamps | --srt | --vtt] <audio>...
       Prints the transcript of each file (any format macOS can read: wav, m4a, mp3, flac, ...).
       --verbatim keeps fillers and false starts; the default is clean text.
-  cohere-metal eval --manifest m.jsonl --out r.jsonl [--verbatim]
+      --timestamps prints JSON instead: {"text", "words": [{"text", "start", "end"}, ...]}, times in seconds.
+      --srt and --vtt print subtitles made from the word times.
+  cohere-metal eval --manifest m.jsonl --out r.jsonl [--verbatim] [--timestamps]
       Transcribes every clip in a manifest ({"id", "wav"} per line) and writes {"id", "hyp", "proc_s"} per line,
-      plus r.jsonl.meta.json. Used by bench/librispeech.sh.
-  cohere-metal bench <audio> [n]       times n runs of one file (default 20)
+      plus r.jsonl.meta.json. Used by bench/librispeech.sh. --timestamps adds "words": [[text, start, end], ...].
+  cohere-metal bench <audio> [n]       times n runs of one file (default 20); --timestamps times them with word times
   cohere-metal profile <audio>         GPU time per kernel (one compute pass each, so slower than a real run)
+  cohere-metal tsbench --manifest m.jsonl   time with and without --timestamps, clip by clip, alternating
 
 Developer probes: gemmbench, gemvbench, stepbench [cfg...], idlebench <audio> [gap s] [n] (see main.swift).
 The model is read from ~/.cache/cohere-metal/nano, or $COHERE_METAL_DIR (make it with tools/export.py).
@@ -71,6 +74,8 @@ func fail(_ message: String) -> Never {
 
 let args = Array(CommandLine.arguments.dropFirst())
 let mode: Engine.Mode = args.contains("--verbatim") ? .verbatim : .clean
+let subtitles = args.contains("--srt") ? "srt" : args.contains("--vtt") ? "vtt" : nil
+let timestamps = args.contains("--timestamps") || subtitles != nil
 // COHERE_METAL_INT4: decoder roles kept at 4 bits ("all", the default; "none" for an all-int8 decoder; or a comma list
 // of Engine.Role names). The encoder always runs in fp16.
 let int4: Set<Engine.Role> = {
@@ -87,11 +92,24 @@ do {
         let engine = try Engine(int4: int4)
         for path in files {
             let audio = try readAudio(path)
-            let (text, t) = try engine.transcribe(audio, mode: mode)
-            print(files.count > 1 ? "\(path): \(text)" : text)
+            let result = try engine.transcribe(audio, mode: mode, timestamps: timestamps)
+            let t = result.timing
+            if let subtitles {
+                print(Subtitles.render(result.words, format: subtitles), terminator: "")
+            } else if timestamps {
+                var json: [String: Any] = ["text": result.text,
+                                           "words": result.words.map { ["text": $0.text, "start": $0.start, "end": $0.end] }]
+                if files.count > 1 { json["file"] = path }
+                if let error = result.alignmentError { json["alignment_error"] = error }
+                let data = try JSONSerialization.data(withJSONObject: json, options: files.count > 1 ? [.sortedKeys] : [.prettyPrinted, .sortedKeys])
+                print(String(decoding: data, as: UTF8.self))
+            } else {
+                print(files.count > 1 ? "\(path): \(result.text)" : result.text)
+            }
             if args.contains("--timing") {
                 fail0(String(format: "  %.1f s of audio in %.1f ms (encoder GPU %.1f, decoder %.1f; %d tokens)",
-                             Double(audio.count) / 16000, t.total * 1000, t.encoder * 1000, t.decoder * 1000, t.tokens))
+                             Double(audio.count) / 16000, (t.total + result.alignSeconds) * 1000, t.encoder * 1000,
+                             t.decoder * 1000, t.tokens) + (timestamps ? String(format: "; aligning words %.2f ms", result.alignSeconds * 1000) : ""))
             }
         }
 
@@ -100,13 +118,13 @@ do {
         let engine = try Engine(int4: int4)
         let audio = try readAudio(args[1])
         let n = args.count > 2 ? Int(args[2]) ?? 20 : 20
-        _ = try engine.transcribe(audio)
+        _ = try engine.transcribe(audio, timestamps: timestamps)
         var totals: [Double] = []
         var last = Engine.Timing()
         for _ in 0..<n {
-            let (_, t) = try engine.transcribe(audio)
-            totals.append(t.total)
-            last = t
+            let result = try engine.transcribe(audio, timestamps: timestamps)
+            totals.append(result.timing.total + result.alignSeconds)
+            last = result.timing
         }
         totals.sort()
         print(String(format: "%.1f s of audio: p50 %.2f ms, min %.2f ms (encoder GPU %.2f, decoder %.2f; %d tokens, %d steps)",
@@ -122,7 +140,9 @@ do {
         let clips = try String(contentsOfFile: manifest, encoding: .utf8).split(separator: "\n").compactMap {
             try JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]
         }
-        if let first = clips.first, let wav = first["wav"] as? String { _ = try? engine.transcribe(try readAudio(wav), mode: mode) }  // warm-up
+        if let first = clips.first, let wav = first["wav"] as? String {  // warm-up
+            _ = try? engine.transcribe(try readAudio(wav), mode: mode, timestamps: timestamps)
+        }
         FileManager.default.createFile(atPath: outPath, contents: nil)
         let out = try FileHandle(forWritingTo: URL(fileURLWithPath: outPath))
         var failed = 0
@@ -133,9 +153,13 @@ do {
             do {
                 let audio = try readAudio(clip["wav"] as? String ?? "")
                 let start = DispatchTime.now().uptimeNanoseconds
-                let (text, _) = try engine.transcribe(audio, mode: mode)
+                let result = try engine.transcribe(audio, mode: mode, timestamps: timestamps)
                 let s = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9
-                row["hyp"] = text
+                row["hyp"] = result.text
+                if timestamps {
+                    row["words"] = result.words.map { [$0.text, $0.start, $0.end] as [Any] }
+                    if let error = result.alignmentError { row["alignment_error"] = error }
+                }
                 row["proc_s"] = s
                 row["dur"] = Double(audio.count) / 16000
                 audioS += Double(audio.count) / 16000
@@ -150,7 +174,7 @@ do {
         }
         try out.close()
         let meta: [String: Any] = [
-            "engine": "cohere-metal", "model": engine.model.config.model, "mode": mode.rawValue,
+            "engine": "cohere-metal", "model": engine.model.config.model, "mode": mode.rawValue, "timestamps": timestamps,
             "int4": int4.count == Engine.Role.allCases.count ? "all" : int4.map(\.rawValue).sorted().joined(separator: ","),
             "load_s": loadS, "clips": clips.count, "failed": failed, "audio_s": audioS, "proc_s": procS,
             "chip": chipName(), "macos": ProcessInfo.processInfo.operatingSystemVersionString,
@@ -163,11 +187,11 @@ do {
         guard args.count > 1 else { fail(usage) }
         let engine = try Engine(int4: int4)
         let audio = try readAudio(args[1])
-        _ = try engine.transcribe(audio)
-        _ = try engine.transcribe(audio)
+        _ = try engine.transcribe(audio, timestamps: timestamps)
+        _ = try engine.transcribe(audio, timestamps: timestamps)
         guard let profiler = Profiler(device: engine.device) else { fail("no GPU timestamps on this device") }
         engine.profiler = profiler
-        let (_, t) = try engine.transcribe(audio)
+        let t = try engine.transcribe(audio, timestamps: timestamps).timing
         let rows = profiler.report()
         let total = rows.reduce(0) { $0 + $1.1 }
         print(String(format: "%.1f s audio, %d tokens: GPU busy %.2f ms (profiled run, wall %.2f ms)", Double(audio.count) / 16000, t.tokens,
@@ -175,6 +199,32 @@ do {
         for (name, us, n) in rows.prefix(30) {
             print(String(format: "  %-34@ %8.1f µs  %5.1f%%  x%d", name as NSString, us, us / total * 100, n))
         }
+
+    case "tsbench":
+        // tsbench --manifest m.jsonl: what word timestamps cost. Each clip runs without and with them back to back, the
+        // order alternating, so drift in the GPU's clocks or in other load falls on both alike.
+        guard let manifest = option("--manifest", in: args) else { fail(usage) }
+        let engine = try Engine(int4: int4)
+        let clips = try String(contentsOfFile: manifest, encoding: .utf8).split(separator: "\n").compactMap {
+            (try JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any])?["wav"] as? String
+        }
+        _ = try engine.transcribe(try readAudio(clips[0]), mode: mode, timestamps: true)  // warm-up, and the heads made
+        var off = 0.0, on = 0.0, align = 0.0, audioS = 0.0
+        func timed(_ audio: [Float], _ ts: Bool) throws -> Double {
+            let start = DispatchTime.now().uptimeNanoseconds
+            let result = try engine.transcribe(audio, mode: mode, timestamps: ts)
+            if ts { align += result.alignSeconds }
+            return Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9
+        }
+        for (n, wav) in clips.enumerated() {
+            let audio = try readAudio(wav)
+            audioS += Double(audio.count) / 16000
+            if n % 2 == 0 { off += try timed(audio, false); on += try timed(audio, true) }
+            else { on += try timed(audio, true); off += try timed(audio, false) }
+        }
+        print(String(format: "%d clips, %.0f s of audio: without timestamps %.0fx real time (%.2f s), with %.0fx (%.2f s, of which "
+                     + "%.2f s aligning on the CPU): %+.1f%% time", clips.count, audioS, audioS / off, off, audioS / on, on, align,
+                     (on / off - 1) * 100))
 
     case "gemmbench":
         // Checks and times the sequence matrix multiply (encoder) for each tile and shape.
@@ -265,4 +315,35 @@ do {
 
 func fail0(_ message: String) {
     FileHandle.standardError.write((message + "\n").data(using: .utf8)!)
+}
+
+/// Subtitles from word times: a cue ends at the end of a sentence, before a line passes 42 characters or 6 seconds,
+/// or at a pause of over a second.
+enum Subtitles {
+    static func render(_ words: [Engine.Word], format: String) -> String {
+        var cues: [[Engine.Word]] = []
+        for word in words {
+            if let cue = cues.last, let last = cue.last {
+                let length = cue.reduce(0) { $0 + $1.text.count + 1 } + word.text.count
+                let ended = last.text.last.map { ".?!".contains($0) } ?? false
+                if !ended && length <= 42 && word.end - cue[0].start <= 6 && word.start - last.end <= 1 {
+                    cues[cues.count - 1].append(word)
+                    continue
+                }
+            }
+            cues.append([word])
+        }
+        func stamp(_ t: Double) -> String {
+            let ms = Int((t * 1000).rounded())
+            return String(format: "%02d:%02d:%02d%@%03d", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60,
+                          format == "srt" ? "," : ".", ms % 1000)
+        }
+        var out = format == "vtt" ? "WEBVTT\n\n" : ""
+        for (i, cue) in cues.enumerated() {
+            if format == "srt" { out += "\(i + 1)\n" }
+            out += "\(stamp(cue[0].start)) --> \(stamp(cue.last!.end))\n"
+            out += cue.map(\.text).joined(separator: " ") + "\n\n"
+        }
+        return out
+    }
 }

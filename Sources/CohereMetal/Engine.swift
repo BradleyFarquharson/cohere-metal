@@ -35,6 +35,8 @@ public final class Engine {
     private var packed: MTLBuffer!
     private var dec: DecoderRefs!
     private var encRefs: EncoderRefs!
+    /// The word timestamp heads and their tokenizer, made the first time timestamps are asked for (Engine+Timestamps.swift).
+    var alignment: (heads: AlignmentHeads, tokenizer: AlignmentTokenizer)?
 
     /// `int4`: decoder roles stored at 4 bits; the rest are int8. All 4-bit scores the same as fp16 (see README, Accuracy)
     /// and reads 37% fewer bytes per token than int8.
@@ -439,7 +441,8 @@ public final class Engine {
 
     // MARK: - one chunk
 
-    private func transcribeChunk(_ audio: ArraySlice<Float>, mode: Mode) throws -> (String, Timing) {
+    /// `heads`: also run the word timestamp heads on this chunk's encoder pass (their outputs are read after it returns).
+    func transcribeChunk(_ audio: ArraySlice<Float>, mode: Mode, heads: AlignmentHeads? = nil) throws -> (String, Timing) {
         var timing = Timing()
         let t0 = Date()
         let T = audio.count / cfg.mel.hop  // the frames the extractor keeps
@@ -458,7 +461,8 @@ public final class Engine {
         let t1 = Date()
         let cb = gpu.queue.makeCommandBuffer()!
         let pass = Pass(cb, profiler: profiler)
-        encodeEncoder(pass, samples: audio.count, T: T, T1: T1, T2: T2, T3: T3)
+        encodeEncoder(pass, samples: audio.count, T: T, T1: T1, T2: T2, T3: T3, heads: heads)
+        heads?.encode(pass, T: T, T3: T3, mel: melBuf, melStats: melStats)
         encodeEmbedding(pass, rows: prompt.count)
         pass.end()
         cb.commit()
@@ -657,7 +661,7 @@ public final class Engine {
                                threadsPerThreadgroup: MTLSize(width: 32 * nsg, height: 1, depth: 1))
     }
 
-    private func encodeEncoder(_ pass: Pass, samples: Int, T: Int, T1: Int, T2: Int, T3: Int) {
+    private func encodeEncoder(_ pass: Pass, samples: Int, T: Int, T1: Int, T2: Int, T3: Int, heads: AlignmentHeads? = nil) {
         let c = cfg.encoder, D = c.dim, F = c.ffn
         // features
         var e = pass.begin("mel")
@@ -710,7 +714,7 @@ public final class Engine {
         gemm(pass, "gemm float 768x4096", x: (sub2p, 0), mat: encRefs.subOut, out: (x, 0), M: T3, N: D, K: 4096)
 
         var tBytes = Int32(T3)
-        for l in encRefs.layers {
+        for (i, l) in encRefs.layers.enumerated() {
             // feed-forward 1 (half step)
             rmsnorm(pass, x: x, wOff: l.normFF1, y: xn, rows: T3, D: D, eps: c.eps)
             gemm(pass, "gemm swiglu 2304x768", x: (xn, 0), mat: l.ff1Gu, out: (h, 0), M: T3, N: F, K: D)
@@ -743,6 +747,7 @@ public final class Engine {
             rmsnorm(pass, x: x, wOff: l.normFF2, y: xn, rows: T3, D: D, eps: c.eps)
             gemm(pass, "gemm swiglu 2304x768", x: (xn, 0), mat: l.ff2Gu, out: (h, 0), M: T3, N: F, K: D)
             gemm(pass, "gemm residual 768x2304", x: (h, 0), mat: l.ff2Down, out: (x, 0), M: T3, N: D, K: F, scale: 0.5)
+            heads?.capture(pass, layer: i, x: x, rows: T3)
         }
         rmsnorm(pass, x: x, wOff: encRefs.encOutNorm, y: enc, rows: T3, D: D, eps: c.eps)
 

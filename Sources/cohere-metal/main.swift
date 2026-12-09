@@ -41,9 +41,10 @@ func readAudio(_ path: String) throws -> [Float] {
             do {
                 try file.read(into: input, frameCount: inCapacity)
             } catch {
-                // AVAudioFile reports the end of the file by throwing; anything else is a real read or decode failure.
-                let e = error as NSError
-                if e.domain != NSOSStatusErrorDomain || e.code != Int(kAudioFileEndOfFileError) { readError = error }
+                // AVAudioFile reports the end of the file by throwing, and which error it throws varies by macOS version
+                // (kAudioFileEndOfFileError, or a bare nil-error on macOS 27). So an error before the last frame is a
+                // real read or decode failure; one at the end is just the end.
+                if file.framePosition < file.length { readError = error }
                 finished = true; outStatus.pointee = .endOfStream; return nil
             }
             if input.frameLength == 0 { finished = true; outStatus.pointee = .endOfStream; return nil }

@@ -73,9 +73,10 @@ final class AlignmentHeads {
         }
         ctcGemm = (try gemm(16, 128, 4, epi: 5), try gemm(32, 128, 4, epi: 5))
         encGemm = (try gemm(16, 32, 2, epi: 5), try gemm(32, 32, 4, epi: 5))
-        melGemm = (try gemm(16, 32, 4, epi: 4), try gemm(64, 64, 8, epi: 4))
+        // Avoid 16x32/4 with EPI_RESIDUAL (#7): 4 simdgroups overlap output elements and race on R += y.
+        melGemm = (try gemm(16, 32, 2, epi: 4), try gemm(64, 64, 8, epi: 4))
         convGemm = (try gemm(16, 32, 4, epi: 5), try gemm(64, 64, 8, epi: 5))
-        pwGemm = (try gemm(16, 32, 4, epi: 4), try gemm(64, 64, 8, epi: 4))
+        pwGemm = (try gemm(16, 32, 2, epi: 4), try gemm(64, 64, 8, epi: 4))
 
         let maxFrames = Int(Engine.maxClipSeconds * 16000) / model.config.mel.hop + 1
         let maxT3 = (maxFrames + 7) / 8 + 1

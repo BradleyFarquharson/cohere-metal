@@ -1579,8 +1579,106 @@ kernel void dec_self_attn_one_t(device const half *qkv [[buffer(0)]],
     if (tid < HD) out[h * HD + tid] = half(o);
 }
 
+// Interleaved-KV variant of attend_dec for cross-attention: KV layout is [maxT3][2][128] (512 contiguous bytes per
+// frame: K then V), qv is passed directly in registers (no q4 TG barrier), and the main loop software-pipelines the
+// next 4 keys while computing softmax on the current 4 keys (exact same 8-simdgroup reduction order as attend_dec).
+template <int NSG>
+inline float attend_dec_kv(float4 qv, device const half4 *KV, int nkeys,
+                           uint tid, uint lane, uint sg, threadgroup float *red)
+{
+    float m = -1e30f, l = 0.0f;
+    float4 o = 0.0f;
+    int j0 = int(sg) * 4;
+    if (j0 < nkeys) {
+        if (j0 + 3 < nkeys) {
+            half4 kc[4], vc[4];
+            _Pragma("unroll")
+            for (int u = 0; u < 4; ++u) {
+                device const half4 *p = KV + size_t(j0 + u) * 64 + lane;
+                kc[u] = p[0];
+                vc[u] = p[32];
+            }
+            while (true) {
+                float s[4];
+                _Pragma("unroll")
+                for (int u = 0; u < 4; ++u) s[u] = dot(float4(kc[u]), qv);
+                const int nextJ0 = j0 + NSG * 4;
+                const bool hasNextFull = (nextJ0 + 3 < nkeys);
+                half4 kn[4], vn[4];
+                if (hasNextFull) {
+                    _Pragma("unroll")
+                    for (int u = 0; u < 4; ++u) {
+                        device const half4 *p = KV + size_t(nextJ0 + u) * 64 + lane;
+                        kn[u] = p[0];
+                        vn[u] = p[32];
+                    }
+                }
+                _Pragma("unroll")
+                for (int u = 0; u < 4; ++u) s[u] = simd_sum(s[u]);
+                const float mn = max(m, max(max(s[0], s[1]), max(s[2], s[3])));
+                const float corr = exp2(m - mn);
+                l *= corr;
+                o *= corr;
+                _Pragma("unroll")
+                for (int u = 0; u < 4; ++u) {
+                    const float pk = exp2(s[u] - mn);
+                    l += pk;
+                    o += pk * float4(vc[u]);
+                }
+                m = mn;
+                j0 = nextJ0;
+                if (!hasNextFull) break;
+                _Pragma("unroll")
+                for (int u = 0; u < 4; ++u) { kc[u] = kn[u]; vc[u] = vn[u]; }
+            }
+        }
+        if (j0 < nkeys) {
+            float s[4];
+            half4 v[4];
+            _Pragma("unroll")
+            for (int u = 0; u < 4; ++u) {
+                const int j = min(j0 + u, nkeys - 1);
+                device const half4 *p = KV + size_t(j) * 64 + lane;
+                s[u] = dot(float4(p[0]), qv);
+                v[u] = p[32];
+            }
+            _Pragma("unroll")
+            for (int u = 0; u < 4; ++u) s[u] = (j0 + u < nkeys) ? simd_sum(s[u]) : -1e30f;
+            const float mn = max(m, max(max(s[0], s[1]), max(s[2], s[3])));
+            const float corr = exp2(m - mn);
+            l *= corr;
+            o *= corr;
+            _Pragma("unroll")
+            for (int u = 0; u < 4; ++u) {
+                const float pk = exp2(s[u] - mn);
+                l += pk;
+                o += pk * float4(v[u]);
+            }
+            m = mn;
+        }
+    }
+    threadgroup float *rm = red + NSG * 128, *rl = rm + NSG;
+    *(threadgroup float4 *)(red + sg * 128 + lane * 4) = o;
+    if (lane == 0) { rm[sg] = m; rl[sg] = l; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        const float my_m = lane < NSG ? rm[lane] : -1e30f;
+        const float my_l = lane < NSG ? rl[lane] : 0.0f;
+        const float M = simd_max(my_m);
+        const float w = lane < NSG ? exp2(my_m - M) : 0.0f;
+        const float L = simd_sum(w * my_l);
+        if (lane < NSG) rm[lane] = w / L;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid >= 128) return 0;
+    float acc = 0;
+    _Pragma("unroll")
+    for (int g = 0; g < NSG; ++g) acc += rm[g] * red[g * 128 + tid];
+    return acc;
+}
+
 // Cross-attention for each row: q-norm, then attention over the encoder's keys and values.
-// kv: half [2 * H][maxT3][128] = K [H][maxT3][128] then V [H][maxT3][128], stride 128 between frames.
+// kv: half [H][maxT3][2][128] (interleaved K, V per frame, stride 256 halfs = 512 bytes).
 // Grid (8 heads, M rows) x NSG simdgroups.
 template <int NSG>
 kernel void dec_cross_attn_t(device const half *qin [[buffer(0)]],
@@ -1598,16 +1696,12 @@ kernel void dec_cross_attn_t(device const half *qin [[buffer(0)]],
 {
     if (st->done) return;
     constexpr int HD = 128;
-    threadgroup float4 q4[32];
     threadgroup float red[NSG * (HD + 2)];
     const int h = tg.x, row = tg.y;
-    if (sg == 0) {
-        const float4 xv = float4(*(device const half4 *)(qin + row * 1024 + h * HD + lane * 4));
-        const float r = rsqrt(simd_sum(dot(xv, xv)) / HD + eps) * ATTN_SCALE_LOG2;
-        q4[lane] = xv * r * *(device const float4 *)(qw + lane * 4);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float o = attend_dec<NSG>((threadgroup const float *)q4, kv + size_t(h) * maxT3 * 128, kv + size_t(8 + h) * maxT3 * 128, 128, S, tid, lane, sg, red);
+    const float4 xv = float4(*(device const half4 *)(qin + row * 1024 + h * HD + lane * 4));
+    const float r = rsqrt(simd_sum(dot(xv, xv)) / float(HD) + eps) * ATTN_SCALE_LOG2;
+    const float4 qv = xv * r * *(device const float4 *)(qw + lane * 4);
+    const float o = attend_dec_kv<NSG>(qv, (device const half4 *)(kv + size_t(h) * maxT3 * 256), S, tid, lane, sg, red);
     if (tid < HD) out[row * 1024 + h * HD + tid] = half(o);
 }
 
@@ -1641,11 +1735,10 @@ kernel void cross_kv_norm_transpose(device const half *src [[buffer(0)]],
     const half4 vv = vIn[lane];
     const float r = rsqrt(simd_sum(dot(kv, kv)) / float(HD) + p.eps);
     kv *= r * w[lane];
-    const size_t dstLayer = size_t(l) * 2 * p.H * p.maxT3 * HD;
-    device half4 *kOut = (device half4 *)(dst + dstLayer + size_t(h) * p.maxT3 * HD + size_t(t) * HD);
-    device half4 *vOut = (device half4 *)(dst + dstLayer + size_t(p.H + h) * p.maxT3 * HD + size_t(t) * HD);
-    kOut[lane] = half4(kv);
-    vOut[lane] = vv;
+    const size_t dstLayer = size_t(l) * p.H * p.maxT3 * (2 * HD);
+    device half4 *kvOut = (device half4 *)(dst + dstLayer + size_t(h) * p.maxT3 * (2 * HD) + size_t(t) * (2 * HD));
+    kvOut[lane] = half4(kv);
+    kvOut[32 + lane] = vv;
 }
 
 struct DispatchIndirectArgs {

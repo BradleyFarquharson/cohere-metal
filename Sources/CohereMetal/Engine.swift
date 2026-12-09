@@ -319,12 +319,13 @@ public final class Engine {
 
     private struct GemmMat {
         let wBuf: MTLBuffer, w: Int, b: Int
-        let opXS, opS, opM, opL, opXL: GemmOp
+        let opXS, opS, opM, opML, opL, opXL: GemmOp
 
         func pick(_ M: Int) -> GemmOp {
             if M <= 50 { return opXS }
             if M <= 110 { return opS }
             if M <= 190 { return opM }
+            if M <= 250 { return opML }
             if M <= 2000 { return opL }
             return opXL
         }
@@ -348,22 +349,23 @@ public final class Engine {
 
     private func resolveEncoder(subConv0W: Int, subDw1W: Int, subDw2W: Int, encDwW: [Int]) throws -> EncoderRefs {
         let c = cfg.encoder, D = c.dim, F = c.ffn, dc = cfg.decoder, DD = dc.dim
+        let isM5 = gpu.device.name.contains("M5")
         func gmat(_ wt: String?, wBuf: MTLBuffer? = nil, _ bias: String?, N: Int, K: Int, epi: Epi) throws -> GemmMat {
             let paired = epi == .swiglu || epi == .glu
             let hasBias = bias != nil
             func makeOp(_ M: Int) throws -> GemmOp {
-                if let sk = Engine.gemmSplitK(M: M, N: N, K: K, epi: epi) {
+                if let sk = Engine.gemmSplitK(M: M, N: N, K: K, epi: epi, isM5: isM5) {
                     let pSplit = try gpu.pipeline("gemm_splitk\(sk.sk)_\(sk.tm)x\(sk.tn)_\(sk.sgs)", ints: [0: epi.rawValue], bools: [1: hasBias])
                     let pRed = try gpu.pipeline("gemm_splitk\(sk.sk)_reduce", ints: [0: epi.rawValue], bools: [1: hasBias])
                     return .splitK(split: pSplit, reduce: pRed, tm: sk.tm, tn: sk.tn, sgs: sk.sgs, sk: sk.sk)
                 }
-                let t = Engine.gemmTile(M: M, N: N, K: K, paired: paired)
+                let t = Engine.gemmTile(M: M, N: N, K: K, paired: paired, isM5: isM5)
                 let p = try gpu.pipeline("gemm_\(t.0)x\(t.1)_\(t.2)", ints: [0: epi.rawValue], bools: [1: hasBias])
                 return .single(p, tm: t.0, tn: t.1, sgs: t.2)
             }
             return GemmMat(wBuf: wBuf ?? model.buffer, w: wt.map { model.offset($0) } ?? 0,
                            b: bias.map { model.offset($0) } ?? 0,
-                           opXS: try makeOp(38), opS: try makeOp(75), opM: try makeOp(138), opL: try makeOp(400), opXL: try makeOp(4600))
+                           opXS: try makeOp(38), opS: try makeOp(75), opM: try makeOp(138), opML: try makeOp(213), opL: try makeOp(400), opXL: try makeOp(4600))
         }
         let layers = try (0..<c.layers).map { i in
             let o = "enc.\(i)."
@@ -786,24 +788,61 @@ public final class Engine {
 
     private func w(_ name: String) -> (MTLBuffer, Int) { (model.buffer, model.offset(name)) }
 
-    /// Tile for the sequence matrix multiply (rows, columns, simdgroups), tuned on Apple M3 Pro (gemmbench).
-    static func gemmTile(M: Int, N: Int, K: Int, paired: Bool) -> (Int, Int, Int) {
+    /// Tile for the sequence matrix multiply (rows, columns, simdgroups). M5 uses tiles tuned on Apple M5 Pro
+    /// (Neural Accelerators favor 32x32/1 and 32x64/2); M1–M4 keep the Apple M3 Pro defaults.
+    static func gemmTile(M: Int, N: Int, K: Int, paired: Bool, isM5: Bool = false) -> (Int, Int, Int) {
+        if isM5 {
+            switch (N, K, paired) {
+            case (256, 256, false): return (32, 32, 2)
+            case (768, 4096, false): return M <= 250 ? (64, 64, 8) : (32, 64, 2)
+            case (2304, 768, true):
+                return M <= 50 ? (32, 32, 4) : M <= 110 ? (16, 32, 1) : M <= 190 ? (32, 32, 1) : M <= 250 ? (32, 64, 2) : (32, 32, 1)
+            case (768, 2304, false): return M <= 250 ? (64, 64, 8) : (32, 64, 2)
+            case (2304, 768, false):
+                return M <= 110 ? (16, 32, 1) : M <= 190 ? (32, 32, 1) : M <= 250 ? (16, 32, 1) : (32, 64, 2)
+            case (768, 768, true): return M <= 190 ? (32, 32, 4) : M <= 250 ? (64, 32, 4) : (32, 64, 2)
+            case (768, 768, false): return M <= 190 ? (32, 32, 4) : M <= 250 ? (64, 64, 8) : (32, 64, 2)
+            case (2048, 768, false): return M <= 50 ? (32, 32, 4) : M <= 110 ? (16, 32, 1) : M <= 190 ? (32, 32, 1) : M <= 250 ? (16, 64, 2) : (32, 64, 2)
+            case (8192, 768, false):
+                return M <= 50 ? (64, 64, 8) : M <= 110 ? (16, 32, 1) : M <= 190 ? (32, 64, 2) : M <= 250 ? (32, 32, 1) : (32, 64, 2)
+            default: return (32, 64, 2)
+            }
+        }
         switch (N, K, paired) {
-        case (256, 256, false): M <= 2000 ? (16, 32, 4) : (64, 64, 8)
-        case (768, 4096, false): (16, 32, 2)
-        case (2304, 768, true): M <= 110 ? (16, 64, 4) : (16, 128, 4)
-        case (768, 2304, false): (16, 32, 2)
-        case (2304, 768, false): M <= 50 ? (8, 128, 4) : M <= 110 ? (16, 64, 4) : M <= 190 ? (16, 32, 2) : (16, 128, 4)
-        case (768, 768, true): M <= 110 ? (16, 32, 2) : (16, 64, 4)
-        case (768, 768, false): M <= 50 ? (8, 32, 2) : M <= 110 ? (16, 32, 2) : M <= 190 ? (16, 64, 4) : (32, 32, 4)
-        case (2048, 768, false): M <= 80 ? (16, 32, 2) : M <= 160 ? (16, 64, 4) : (32, 32, 4)
-        case (8192, 768, false): M <= 50 ? (8, 64, 2) : M <= 110 ? (16, 32, 1) : (16, 128, 4)
-        default: (16, 32, 2)
+        case (256, 256, false): return M <= 2000 ? (16, 32, 4) : (64, 64, 8)
+        case (768, 4096, false): return (16, 32, 2)
+        case (2304, 768, true): return M <= 110 ? (16, 64, 4) : (16, 128, 4)
+        case (768, 2304, false): return (16, 32, 2)
+        case (2304, 768, false): return M <= 50 ? (8, 128, 4) : M <= 110 ? (16, 64, 4) : M <= 190 ? (16, 32, 2) : (16, 128, 4)
+        case (768, 768, true): return M <= 110 ? (16, 32, 2) : (16, 64, 4)
+        case (768, 768, false): return M <= 50 ? (8, 32, 2) : M <= 110 ? (16, 32, 2) : M <= 190 ? (16, 64, 4) : (32, 32, 4)
+        case (2048, 768, false): return M <= 80 ? (16, 32, 2) : M <= 160 ? (16, 64, 4) : (32, 32, 4)
+        case (8192, 768, false): return M <= 50 ? (8, 64, 2) : M <= 110 ? (16, 32, 1) : (16, 128, 4)
+        default: return (16, 32, 2)
         }
     }
 
     /// Split-K configuration when splitting K beats single-pass GEMM (uses dead `sub0` scratch; never for crossKV).
-    private static func gemmSplitK(M: Int, N: Int, K: Int, epi: Epi) -> (tm: Int, tn: Int, sgs: Int, sk: Int)? {
+    private static func gemmSplitK(M: Int, N: Int, K: Int, epi: Epi, isM5: Bool) -> (tm: Int, tn: Int, sgs: Int, sk: Int)? {
+        if isM5 {
+            // Preserve baseline SK counts per bucket so K-reduction rounding matches main on transcripts and word timestamps.
+            switch (N, K, epi) {
+            case (768, 4096, .float):
+                if M <= 50 { return (16, 32, 1, 4) }
+                if M <= 110 { return (16, 32, 1, 2) }
+                if M <= 190 { return (16, 32, 1, 4) }
+                return nil
+            case (768, 2304, .residual):
+                if M <= 160 { return (16, 32, 1, 4) }
+                return nil
+            case (768, 768, .glu):
+                if M <= 50 { return (16, 32, 1, 4) }
+                if M <= 110 { return (16, 32, 1, 2) }
+                return nil
+            default:
+                return nil
+            }
+        }
         switch (N, K, epi) {
         case (768, 4096, .float):
             if M <= 50 { return (16, 32, 2, 4) }
@@ -1213,13 +1252,14 @@ public final class Engine {
 
     /// Compiles every pipeline up front so the first transcription doesn't pay for it.
     private func warmPipelines() throws {
+        let isM5 = gpu.device.name.contains("M5")
         for shape in gemmShapes {
-            for M in [38, 75, 138, 400, 4600] {
-                if let sk = Engine.gemmSplitK(M: M, N: shape.N, K: shape.K, epi: shape.epi) {
+            for M in [38, 75, 138, 213, 400, 4600] {
+                if let sk = Engine.gemmSplitK(M: M, N: shape.N, K: shape.K, epi: shape.epi, isM5: isM5) {
                     _ = try gpu.pipeline("gemm_splitk\(sk.sk)_\(sk.tm)x\(sk.tn)_\(sk.sgs)", ints: [0: shape.epi.rawValue], bools: [1: shape.bias])
                     _ = try gpu.pipeline("gemm_splitk\(sk.sk)_reduce", ints: [0: shape.epi.rawValue], bools: [1: shape.bias])
                 } else {
-                    let (tm, tn, sgs) = Engine.gemmTile(M: M, N: shape.N, K: shape.K, paired: shape.epi == .swiglu || shape.epi == .glu)
+                    let (tm, tn, sgs) = Engine.gemmTile(M: M, N: shape.N, K: shape.K, paired: shape.epi == .swiglu || shape.epi == .glu, isM5: isM5)
                     _ = try gpu.pipeline("gemm_\(tm)x\(tn)_\(sgs)", ints: [0: shape.epi.rawValue], bools: [1: shape.bias])
                 }
             }

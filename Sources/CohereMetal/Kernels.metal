@@ -1804,3 +1804,97 @@ kernel void dec_next(device const ArgmaxPair *pairs [[buffer(0)]],
     ((device float4 *)x)[tid] = float4(((device const half4 *)(E + next * 1024))[tid]);
     if (tid == 0) st->pos = pos + 1;
 }
+
+// Research opt-in (--beam): exact argmax + top-2 margin from float[vocab] logits.
+// Only updates minMargin (margins[0]) when the winning token is a word token (isWord[i1] != 0),
+// skipping punctuation-only uncertainty (which accounted for 59% of triggers on dev!).
+kernel void dec_next_margin(device const float *logits [[buffer(0)]],
+                            device int *tokens [[buffer(1)]],
+                            device DecState *st [[buffer(2)]],
+                            constant int &vocab [[buffer(3)]],
+                            device const half *E [[buffer(4)]],
+                            device float *x [[buffer(5)]],
+                            device DispatchIndirectArgs *indirectArgs [[buffer(6)]],
+                            constant int &numIndirect [[buffer(7)]],
+                            device float *margins [[buffer(8)]],
+                            device const uchar *isWord [[buffer(9)]],
+                            uint tid [[thread_position_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]])
+{
+    if (st->done) return;
+    threadgroup float bv1[8], bv2[8];
+    threadgroup int bi1[8];
+    threadgroup int next, finished = 0;
+    const int pos = st->pos;
+    float b1 = -INFINITY, b2 = -INFINITY;
+    int i1 = 0x7FFFFFFF;
+    for (int i = int(tid); i < vocab; i += 256) {
+        const float v = logits[i];
+        if (v > b1 || (v == b1 && i < i1)) {
+            b2 = b1; b1 = v; i1 = i;
+        } else if (v > b2) {
+            b2 = v;
+        }
+    }
+    _Pragma("unroll")
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ob1 = simd_shuffle_down(b1, off);
+        const float ob2 = simd_shuffle_down(b2, off);
+        const int oi1 = simd_shuffle_down(i1, off);
+        if (ob1 > b1 || (ob1 == b1 && oi1 < i1)) {
+            b2 = max(b1, ob2); b1 = ob1; i1 = oi1;
+        } else {
+            b2 = max(b2, ob1);
+        }
+    }
+    if (lane == 0) { bv1[sg] = b1; bv2[sg] = b2; bi1[sg] = i1; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        b1 = lane < 8 ? bv1[lane] : -INFINITY;
+        b2 = lane < 8 ? bv2[lane] : -INFINITY;
+        i1 = lane < 8 ? bi1[lane] : 0x7FFFFFFF;
+        _Pragma("unroll")
+        for (int off = 4; off > 0; off >>= 1) {
+            const float ob1 = simd_shuffle_down(b1, off);
+            const float ob2 = simd_shuffle_down(b2, off);
+            const int oi1 = simd_shuffle_down(i1, off);
+            if (ob1 > b1 || (ob1 == b1 && oi1 < i1)) {
+                b2 = max(b1, ob2); b1 = ob1; i1 = oi1;
+            } else {
+                b2 = max(b2, ob1);
+            }
+        }
+        if (lane == 0) {
+            tokens[pos + 1] = i1;
+            const float m = b1 - b2;
+            margins[pos + 1] = m;
+            if (isWord[i1] != 0 && m < margins[0]) margins[0] = m;
+            next = i1;
+            finished = i1 == st->eos || pos + 2 >= st->maxLen;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (finished) {
+        if (tid == 0) st->done = 1;
+        if (int(tid) < numIndirect) indirectArgs[tid] = { 0, 0, 0 };
+        return;
+    }
+    ((device float4 *)x)[tid] = float4(((device const half4 *)(E + next * 1024))[tid]);
+    if (tid == 0) st->pos = pos + 1;
+}
+
+// Research opt-in (--beam): copy `nPos` positions of KV cache across all L=4 layers x 4 kv_heads (16 slices).
+kernel void copy_kv_beam(device const half4 *srcK [[buffer(0)]],
+                         device const half4 *srcV [[buffer(1)]],
+                         device half4 *dstK [[buffer(2)]],
+                         device half4 *dstV [[buffer(3)]],
+                         constant int &maxLen [[buffer(4)]],
+                         uint2 tg [[threadgroup_position_in_grid]],
+                         uint lane [[thread_index_in_simdgroup]])
+{
+    const int pos = tg.x, slice = tg.y;
+    const int off = (slice * maxLen + pos) * 32 + lane;
+    dstK[off] = srcK[off];
+    dstV[off] = srcV[off];
+}

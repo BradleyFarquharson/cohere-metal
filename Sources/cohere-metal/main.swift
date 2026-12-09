@@ -5,18 +5,23 @@ import Foundation
 let usage = """
 cohere-metal: Cohere Transcribe 2.0 Nano on the Mac's GPU.
 
-  cohere-metal transcribe [--language <code>|auto] [--verbatim] [--timing] [--timestamps | --srt | --vtt] <audio>...
+  cohere-metal transcribe [--language <code>|auto] [--verbatim] [--timing] [--timestamps | --srt | --vtt] [--compact <dir>] [--beam] <audio>...
       Prints the transcript of each file (any format macOS can read: wav, m4a, mp3, flac, ...).
       --language selects any of the 14 Cohere languages (ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh) or auto (default: en).
       --verbatim keeps fillers and false starts; the default is clean text.
       --timestamps prints JSON instead: {"text", "words": [{"text", "start", "end"}, ...]}, times in seconds.
       --srt and --vtt print subtitles made from the word times.
-  cohere-metal eval --manifest m.jsonl --out r.jsonl [--language <code>|auto] [--verbatim] [--timestamps]
+      --compact runs the 200 MB model made by tools/build_compact.sh (no word times yet). $COHERE_METAL_COMPACT does the same.
+      --beam takes a second look at uncertain words: a little more accurate, slower on hard clips (no word times yet).
+  cohere-metal eval --manifest m.jsonl --out r.jsonl [--language <code>|auto] [--verbatim] [--timestamps] [--compact <dir>] [--beam]
       Transcribes every clip in a manifest ({"id", "wav"} per line) and writes {"id", "hyp", "proc_s"} per line,
       plus r.jsonl.meta.json. Used by bench/librispeech.sh. --timestamps adds "words": [[text, start, end], ...].
-  cohere-metal bench <audio> [n]       times n runs of one file (default 20); --timestamps times them with word times
+  cohere-metal bench <audio> [n] [--compact <dir>]   times n runs of one file (default 20); --timestamps times them with word times
+  cohere-metal membench <audio> [--compact <dir>]    memory in use after loading and after one transcription
   cohere-metal profile <audio>         GPU time per kernel (one compute pass each, so slower than a real run)
   cohere-metal tsbench --manifest m.jsonl   time with and without --timestamps, clip by clip, alternating
+  cohere-metal calibrate --manifest m.jsonl --out <dir> [--limit 160]
+      Records how the encoder's inputs look on real speech, for tools/export_compact.py. Used by tools/build_compact.sh.
 
 Developer probes: gemmbench, gemvbench, stepbench [cfg...], idlebench <audio> [gap s] [n] (see main.swift).
 The model is read from ~/.cache/cohere-metal/nano, or $COHERE_METAL_DIR (make it with tools/export.py).
@@ -107,6 +112,12 @@ let encoderBackend: Engine.EncoderBackend = {
 func loadedEngine() throws -> (engine: Engine, load: Double, ready: Double) {
     let t0 = Date()
     let engine = try Engine(int4: int4, encoder: encoderBackend)
+    if let s = option("--skip-enc", in: args) {
+        engine.skipEncLayers = Set(s.split(separator: ",").compactMap { Int($0) })
+    }
+    if let s = option("--skip-dec", in: args) {
+        engine.skipDecLayers = Set(s.split(separator: ",").compactMap { Int($0) })
+    }
     let load = Date().timeIntervalSince(t0)
     print(String(format: "model loaded in %.2f s", load))
     try engine.waitForNeuralEngine()
@@ -122,7 +133,7 @@ do {
         var idx = 1
         while idx < args.count {
             let a = args[idx]
-            if a == "--language" || a == "-l" {
+            if ["--language", "-l", "--compact", "--skip-enc", "--skip-dec"].contains(a) {
                 idx += 2
                 continue
             }
@@ -130,9 +141,43 @@ do {
             idx += 1
         }
         if files.isEmpty { fail(usage) }
+        if let compactDir = option("--compact", in: args) ?? ProcessInfo.processInfo.environment["COHERE_METAL_COMPACT"] {
+            if timestamps { fail("--timestamps, --srt and --vtt need the full model; leave out --compact") }
+            let ce = try CompactEngine(folder: URL(fileURLWithPath: compactDir, isDirectory: true))
+            for path in files {
+                let audio = try readAudio(path)
+                let start = Date()
+                let text = args.contains("--beam")
+                    ? try ce.transcribeBeam(audio, mode: mode, language: language).text
+                    : try ce.transcribe(audio, mode: mode, language: language).text
+                print(files.count > 1 ? "\(path): \(text)" : text)
+                if args.contains("--timing") {
+                    fail0(String(format: "  %.1f s of audio in %.1f ms", Double(audio.count) / 16000,
+                                 Date().timeIntervalSince(start) * 1000))
+                }
+            }
+            break
+        }
         let engine = try Engine(int4: int4, encoder: encoderBackend)
+    if let s = option("--skip-enc", in: args) {
+        engine.skipEncLayers = Set(s.split(separator: ",").compactMap { Int($0) })
+    }
+    if let s = option("--skip-dec", in: args) {
+        engine.skipDecLayers = Set(s.split(separator: ",").compactMap { Int($0) })
+    }
+        if args.contains("--beam") && timestamps { fail("--beam does not give word times yet; leave out --beam or --timestamps") }
         for path in files {
             let audio = try readAudio(path)
+            if args.contains("--beam") {
+                let start = Date()
+                let text = try engine.transcribeBeam(audio, mode: mode, language: language).text
+                print(files.count > 1 ? "\(path): \(text)" : text)
+                if args.contains("--timing") {
+                    fail0(String(format: "  %.1f s of audio in %.1f ms", Double(audio.count) / 16000,
+                                 Date().timeIntervalSince(start) * 1000))
+                }
+                continue
+            }
             let result = try engine.transcribe(audio, mode: mode, language: language, timestamps: timestamps)
             let t = result.timing
             if let subtitles {
@@ -156,6 +201,25 @@ do {
 
     case "bench":
         guard args.count > 1 else { fail(usage) }
+        if let compactDir = option("--compact", in: args) ?? ProcessInfo.processInfo.environment["COHERE_METAL_COMPACT"] {
+            let t0 = Date()
+            let ce = try CompactEngine(folder: URL(fileURLWithPath: compactDir, isDirectory: true))
+            print(String(format: "compact model loaded in %.3f s (weights %.2f MiB, Metal GPU %.1f MiB)",
+                         Date().timeIntervalSince(t0), Double(ce.weightsBytes) / 1048576.0, Double(ce.device.currentAllocatedSize) / 1048576.0))
+            let audio = try readAudio(args[1])
+            let n = args.count > 2 ? Int(args[2]) ?? 15 : 15
+            _ = try ce.transcribe(audio, mode: mode, language: language)
+            var totals: [Double] = []; var last = Engine.Timing()
+            for _ in 0..<n {
+                let (_, t) = try ce.transcribe(audio, mode: mode, language: language)
+                totals.append(t.total); last = t
+            }
+            totals.sort()
+            print(String(format: "%.1f s of audio [compact]: p50 %.2f ms, min %.2f ms (encoder %.2f, decoder %.2f; %d tokens, %d steps)",
+                         Double(audio.count) / 16000, totals[n / 2] * 1000, totals[0] * 1000, last.encoder * 1000,
+                         last.decoder * 1000, last.tokens, last.steps))
+            break
+        }
         let engine = try loadedEngine().engine
         let audio = try readAudio(args[1])
         let n = args.count > 2 ? Int(args[2]) ?? 20 : 20
@@ -174,17 +238,92 @@ do {
 
     case "eval":
         guard let manifest = option("--manifest", in: args), let outPath = option("--out", in: args) else { fail(usage) }
+        if let compactDir = option("--compact", in: args) ?? ProcessInfo.processInfo.environment["COHERE_METAL_COMPACT"] {
+            let t0 = Date()
+            let ce = try CompactEngine(folder: URL(fileURLWithPath: compactDir, isDirectory: true))
+            if let s = option("--skip-enc", in: args) {
+                ce.skipEncLayers = Set(s.split(separator: ",").compactMap { Int($0) })
+            }
+            let loadS = Date().timeIntervalSince(t0)
+            print(String(format: "compact model loaded in %.3f s (weights %.2f MiB, Metal GPU %.1f MiB)",
+                         loadS, Double(ce.weightsBytes) / 1048576.0, Double(ce.device.currentAllocatedSize) / 1048576.0))
+            let clips = try String(contentsOfFile: manifest, encoding: .utf8).split(separator: "\n").compactMap {
+                try JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]
+            }
+            let useBeamC = args.contains("--beam")
+            let beamTauC = Float(option("--tau", in: args) ?? "0.5") ?? 0.5
+            let beamAlphaC = Double(option("--alpha", in: args) ?? "0.8") ?? 0.8
+            let beamWidthC = Int(option("--beam-width", in: args) ?? "4") ?? 4
+            if let first = clips.first, let wav = first["wav"] as? String {
+                if useBeamC {
+                    _ = try? ce.transcribeBeam(try readAudio(wav), mode: mode, language: language,
+                                               beamWidth: beamWidthC, marginTau: beamTauC, lengthAlpha: beamAlphaC)
+                } else {
+                    _ = try? ce.transcribe(try readAudio(wav), mode: mode, language: language)
+                }
+            }
+            FileManager.default.createFile(atPath: outPath, contents: nil)
+            let out = try FileHandle(forWritingTo: URL(fileURLWithPath: outPath))
+            var failed = 0, beamTriggered = 0; var audioS = 0.0, procS = 0.0
+            for (n, clip) in clips.enumerated() {
+                let id = clip["id"] as? String ?? ""
+                let clipLang = (option("--language", in: args) != nil || option("-l", in: args) != nil)
+                    ? language : ((clip["lang"] as? String)?.lowercased() ?? language)
+                var row: [String: Any] = ["id": id, "lang": clipLang]
+                do {
+                    let audio = try readAudio(clip["wav"] as? String ?? "")
+                    let start = DispatchTime.now().uptimeNanoseconds
+                    let txt: String
+                    if useBeamC {
+                        let br = try ce.transcribeBeam(audio, mode: mode, language: clipLang,
+                                                       beamWidth: beamWidthC, marginTau: beamTauC, lengthAlpha: beamAlphaC)
+                        txt = br.text
+                        if br.didBeam { beamTriggered += 1 }
+                    } else {
+                        txt = try ce.transcribe(audio, mode: mode, language: clipLang).text
+                    }
+                    let s = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9
+                    row["hyp"] = txt; row["proc_s"] = s; row["dur"] = Double(audio.count) / 16000
+                    audioS += Double(audio.count) / 16000; procS += s
+                } catch { failed += 1; row["error"] = String(describing: error) }
+                out.write(try JSONSerialization.data(withJSONObject: row))
+                out.write("\n".data(using: .utf8)!)
+                if (n + 1) % 100 == 0 || n + 1 == clips.count { print("\(n + 1)/\(clips.count) done") }
+            }
+            try out.close()
+            let meta: [String: Any] = [
+                "engine": useBeamC ? "cohere-metal-compact-beam" : "cohere-metal-compact", "weights_bytes": ce.weightsBytes,
+                "metal_gpu_bytes": ce.device.currentAllocatedSize, "load_s": loadS,
+                "clips": clips.count, "failed": failed, "beam_triggered": beamTriggered,
+                "audio_s": audioS, "proc_s": procS, "chip": chipName(),
+            ]
+            try JSONSerialization.data(withJSONObject: meta, options: [.prettyPrinted, .sortedKeys]).write(to: URL(fileURLWithPath: outPath + ".meta.json"))
+            print(String(format: "%.0f s of audio in %.1f s: %.0fx real time (Metal GPU %.1f MiB%@)",
+                         audioS, procS, audioS / max(procS, 1e-9), Double(ce.device.currentAllocatedSize) / 1048576.0,
+                         useBeamC ? ", beam \(beamTriggered)/\(clips.count)" : ""))
+            break
+        }
         let (engine, loadS, readyS) = try loadedEngine()
         let clips = try String(contentsOfFile: manifest, encoding: .utf8).split(separator: "\n").compactMap {
             try JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]
         }
+        let useBeam = args.contains("--beam")
+        let beamTau = Float(option("--tau", in: args) ?? "0.5") ?? 0.5
+        let beamAlpha = Double(option("--alpha", in: args) ?? "0.8") ?? 0.8
+        let beamWidth = Int(option("--beam-width", in: args) ?? "4") ?? 4
         if let first = clips.first, let wav = first["wav"] as? String {  // warm-up
-            _ = try? engine.transcribe(try readAudio(wav), mode: mode, language: language, timestamps: timestamps)
+            if useBeam {
+                _ = try? engine.transcribeBeam(try readAudio(wav), mode: mode, language: language,
+                                               beamWidth: beamWidth, marginTau: beamTau, lengthAlpha: beamAlpha)
+            } else {
+                _ = try? engine.transcribe(try readAudio(wav), mode: mode, language: language, timestamps: timestamps)
+            }
         }
         FileManager.default.createFile(atPath: outPath, contents: nil)
         let out = try FileHandle(forWritingTo: URL(fileURLWithPath: outPath))
         var failed = 0
         var audioS = 0.0, procS = 0.0
+        var beamedCount = 0
         for (n, clip) in clips.enumerated() {
             let id = clip["id"] as? String ?? ""
             let clipLang = (option("--language", in: args) != nil || option("-l", in: args) != nil)
@@ -193,24 +332,39 @@ do {
             do {
                 let audio = try readAudio(clip["wav"] as? String ?? "")
                 let start = DispatchTime.now().uptimeNanoseconds
-                let result = try engine.transcribe(audio, mode: mode, language: clipLang, timestamps: timestamps)
-                let s = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9
-                row["hyp"] = result.text
-                if timestamps {
-                    row["words"] = result.words.map { [$0.text, $0.start, $0.end] as [Any] }
-                    if let error = result.alignmentError { row["alignment_error"] = error }
+                if useBeam {
+                    let res = try engine.transcribeBeam(audio, mode: mode, language: clipLang,
+                                                        beamWidth: beamWidth, marginTau: beamTau, lengthAlpha: beamAlpha)
+                    let s = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9
+                    row["hyp"] = res.text
+                    row["did_beam"] = res.didBeam
+                    if res.didBeam { beamedCount += 1 }
+                    row["proc_s"] = s
+                    row["dur"] = Double(audio.count) / 16000
+                    audioS += Double(audio.count) / 16000
+                    procS += s
+                } else {
+                    let result = try engine.transcribe(audio, mode: mode, language: clipLang, timestamps: timestamps)
+                    let s = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9
+                    row["hyp"] = result.text
+                    if timestamps {
+                        row["words"] = result.words.map { [$0.text, $0.start, $0.end] as [Any] }
+                        if let error = result.alignmentError { row["alignment_error"] = error }
+                    }
+                    row["proc_s"] = s
+                    row["dur"] = Double(audio.count) / 16000
+                    audioS += Double(audio.count) / 16000
+                    procS += s
                 }
-                row["proc_s"] = s
-                row["dur"] = Double(audio.count) / 16000
-                audioS += Double(audio.count) / 16000
-                procS += s
             } catch {
                 failed += 1
                 row["error"] = String(describing: error)
             }
             out.write(try JSONSerialization.data(withJSONObject: row))
             out.write("\n".data(using: .utf8)!)
-            if (n + 1) % 100 == 0 || n + 1 == clips.count { print("\(n + 1)/\(clips.count) done") }
+            if (n + 1) % 100 == 0 || n + 1 == clips.count {
+                print("\(n + 1)/\(clips.count) done" + (useBeam ? " (beamed \(beamedCount))" : ""))
+            }
         }
         try out.close()
         let meta: [String: Any] = [
@@ -345,6 +499,62 @@ do {
             print(String(format: "after %.1f s idle: wall %.1f ms (encoder %.1f, decoder %.1f)", gap, wall * 1000,
                          t.encoder * 1000, t.decoder * 1000))
         }
+
+    case "calibrate":
+        guard let manifest = option("--manifest", in: args), let outDir = option("--out", in: args) else { fail(usage) }
+        let limit = Int(option("--limit", in: args) ?? "160") ?? 160
+        let engine = try loadedEngine().engine
+        let lines = try String(contentsOfFile: manifest, encoding: .utf8).split(separator: "\n")
+        let step = max(1, lines.count / limit)
+        var clips: [[Float]] = []
+        for idx in stride(from: 0, to: lines.count, by: step) {
+            if clips.count >= limit { break }
+            if let obj = try JSONSerialization.jsonObject(with: Data(lines[idx].utf8)) as? [String: Any],
+               let wav = obj["wav"] as? String {
+                clips.append(try readAudio(wav))
+            }
+        }
+        let t0 = Date()
+        try engine.collectEncoderHessians(clips, outDir: URL(fileURLWithPath: outDir, isDirectory: true))
+        print(String(format: "Calibration complete in %.1f s", Date().timeIntervalSince(t0)))
+
+    case "membench":
+        func memStats() -> (physMB: Double, rssMB: Double) {
+            var info = task_vm_info_data_t()
+            var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.stride / MemoryLayout<natural_t>.stride)
+            let kr = withUnsafeMutablePointer(to: &info) {
+                $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                    task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+                }
+            }
+            if kr != KERN_SUCCESS { return (-1, -1) }
+            return (Double(info.phys_footprint) / 1048576.0, Double(info.resident_size) / 1048576.0)
+        }
+        let m0 = memStats()
+        if let compactDir = option("--compact", in: args) ?? ProcessInfo.processInfo.environment["COHERE_METAL_COMPACT"] {
+            let t0 = Date()
+            let ce = try CompactEngine(folder: URL(fileURLWithPath: compactDir, isDirectory: true))
+            let loadS = Date().timeIntervalSince(t0)
+            let m1 = memStats()
+            let wav = args.count > 1 && !args[1].hasPrefix("-") ? args[1] : "bench/data/long.wav"
+            let audio = try readAudio(wav)
+            let (_, t) = try ce.transcribe(audio, mode: mode, language: language)
+            let m2 = memStats()
+            let gpuMB = Double(ce.device.currentAllocatedSize) / 1048576.0
+            print(String(format: "membench [compact %.2f MiB]: load=%.3fs | pre: phys=%.1f MiB rss=%.1f MiB | post-load: phys=%.1f MiB rss=%.1f MiB | post-long: phys=%.1f MiB rss=%.1f MiB | Metal GPU=%.1f MiB | wall=%.1f ms",
+                         Double(ce.weightsBytes) / 1048576.0, loadS,
+                         m0.physMB, m0.rssMB, m1.physMB, m1.rssMB, m2.physMB, m2.rssMB, gpuMB, t.total * 1000))
+            break
+        }
+        let (engine, loadS, _) = try loadedEngine()
+        let m1 = memStats()
+        let wav = args.count > 1 ? args[1] : "bench/data/long.wav"
+        let audio = try readAudio(wav)
+        let (_, t) = try engine.transcribe(audio, mode: mode, language: language)
+        let m2 = memStats()
+        let gpuMB = Double(engine.device.currentAllocatedSize) / 1048576.0
+        print(String(format: "membench: load=%.2fs | pre: phys=%.1f MB rss=%.1f MB | post-load: phys=%.1f MB rss=%.1f MB | post-long: phys=%.1f MB rss=%.1f MB | Metal GPU=%.1f MB | wall=%.1f ms",
+                     loadS, m0.physMB, m0.rssMB, m1.physMB, m1.rssMB, m2.physMB, m2.rssMB, gpuMB, t.total * 1000))
 
     default:
         print(usage)

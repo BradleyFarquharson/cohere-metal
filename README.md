@@ -52,6 +52,48 @@ The CLI reads anything macOS can decode, including wav, m4a, mp3, flac and aiff.
 
 The first run after a build takes a few seconds longer while macOS compiles the kernels for your GPU. After that, loading takes well under a second.
 
+## The 200 MB model
+
+There's also a smaller version of the model: a 210 MB file instead of 913 MB, using a quarter of the GPU memory. On clean speech it's as accurate as Cohere's own code; on noisy speech it makes about 1 more error in 1,000 words. It's opt-in; the full model stays the default.
+
+LibriSpeech, clean mode, scored the same way as the table above:
+
+| | Model file | GPU memory | test-clean WER | test-other WER |
+|---|---|---|---|---|
+| Cohere's PyTorch code (bf16) | 912 MB | | 1.83% | 3.46% |
+| cohere-metal, full model | 913 MB | 1,042 MB | 1.82% | 3.45% |
+| **cohere-metal, 200 MB model** | **210 MB** | **254 MB** | **1.84%** | 3.56% |
+| **200 MB model with `--beam`** | **210 MB** | **286 MB** | **1.83%** | 3.52% |
+
+- test-other is LibriSpeech's harder set: 2,939 clips, 5.3 hours of noisier, less clear speech.
+- **Speed.** On test-clean the 200 MB model ran at 398x real time and Cohere's PyTorch code at 62x. An 87-second recording takes 172 ms against the full model's 163 ms, about 5% slower. These were measured with other apps running, so treat them as rough.
+- **Load time.** 0.06 s.
+- `--beam` takes a second look at words the model is unsure of, on about a quarter of clips. It gains a little accuracy and halves the speed (206x on test-clean).
+- Word timestamps need the full model for now.
+- `--beam` works with the full model too: 1.79% on test-clean and 3.42% on test-other, a little better than Cohere's code.
+
+### Build it
+
+You need the full model first (see Quick start). Then:
+
+```bash
+.venv/bin/pip install -r tools/requirements.txt   # adds scipy, if your .venv is older
+tools/build_compact.sh                            # writes ~/.cache/cohere-metal/nano-compact
+.build/release/cohere-metal transcribe --compact ~/.cache/cohere-metal/nano-compact recording.m4a
+```
+
+The script downloads LibriSpeech dev-clean (337 MB) the first time and takes about a minute after that. It uses 160 of those clips to see how the encoder's inputs look on real speech. dev-clean shares no speakers with the test sets above. You can pass your own manifest of clips instead.
+
+From Swift, use `CompactEngine(folder:)` in place of `Engine()`. It has the same `transcribe` call, plus `transcribeBeam`.
+
+### How it's made smaller
+
+- **Encoder at 3 bits.** Each encoder weight matrix is rotated with a Walsh-Hadamard transform, which spreads out the few unusually large weights, then rounded to 3 bits in groups of 64. The rounding uses GPTQ, which makes up for each column's error in the columns still to come, guided by how the encoder's inputs look on real speech.
+- **Unpacked on the fly.** Just before each matrix multiply, a kernel unpacks that matrix into a 12 MB scratch buffer small enough to stay in the chip's cache. The multiply then runs on the same fp16 tensor-op kernels as the full model.
+- **Decoder at 4 bits.** The full model already runs its decoder at 4 bits; here the 4-bit copy is the only one stored, and the output layer shares the token embedding's copy.
+
+`tools/export_compact.py` can also write 2-bit and ternary (-1, 0, +1) encoders. They're smaller but noticeably less accurate: in our tests a ternary model was 121 MB and scored 2.6% on test-clean.
+
 ## Use it from Swift
 
 ```swift
@@ -137,12 +179,16 @@ try engine.waitForNeuralEngine()                  // optional: block until it's 
 
 `tools/reference.py check <wav>` runs a plain fp32 PyTorch forward pass over the exported weights and compares its tokens with Cohere's own implementation. The LibriSpeech table above compares the finished engine with Cohere's code on 2,620 clips.
 
+## A quirk in the released weights
+
+One row of the CTC head that times words (`aux_ctc.heads.8`, the row for the Greek word piece "διαίτε", id 8834) is about four times larger than the rest: its length is 506, where the median row is 121 and the next largest 152. It wins every frame. On 40 test-clean clips it was the top choice in all 3,470 frames, ahead of the next token by 635 logits on average. Word times still come out right, because forced alignment only compares the tokens in the transcript, and this row lowers all of them by the same amount. But anyone reading the head's own predictions, without a transcript, gets "διαίτε" everywhere. The engine leaves the row as released, so its times match transformers'.
+
 ## Limits
 
 - **Languages.** The export builds prompts for all 14 of the model's languages and `auto` (`--language de`, or `language: "de"` in Swift). Accuracy is measured on English only; German, French and Japanese were spot-checked. Word timestamps split words at spaces, so they work for every language but Chinese and Japanese, which transformers times token by token.
 - **Timestamps for its own transcripts only.** The model can also time a transcript you already have (forced alignment); the engine doesn't offer that yet.
 - **No streaming.** It transcribes whole clips. At these speeds you can re-run on the growing clip if you want live text.
-- **Tested on one Mac**, an M5 Pro. Other Apple Silicon chips that run macOS 26 should work, but the kernel tile sizes were tuned on this one.
+- **Tested on one Mac**, an M5 Pro. Other Apple Silicon chips that run macOS 26 should work. M5 chips get their own encoder tile sizes, which make long recordings about 10% faster there; other chips keep the original ones.
 
 ## Layout
 
@@ -153,6 +199,8 @@ Sources/cohere-metal/   the CLI
 tools/export.py         Hugging Face model -> weights.bin + index.json + vocab.json + alignment.json
 tools/reference.py      fp32 PyTorch reference over the exported weights
 tools/export_coreml.py  the optional Neural Engine encoder -> encoder.mlmodelc (see "The Neural Engine encoder")
+tools/build_compact.sh  the 200 MB model (see "The 200 MB model"): calibrate, then tools/export_compact.py;
+                        it runs in CompactEngine.swift + Compact.metal
 bench/                  LibriSpeech download, runners and scoring
 ```
 

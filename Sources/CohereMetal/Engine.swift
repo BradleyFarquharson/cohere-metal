@@ -433,6 +433,15 @@ public final class Engine {
         return (texts.joined(separator: Engine.separator(language)), timing)
     }
 
+    /// Runs the model once on a second of silence and drops the text. `transcribe` skips silence, so this is the way
+    /// to keep the GPU's clocks up: call it every 200 ms or so while someone is speaking, and the real transcription is
+    /// fast when they stop (README, "Latency after idle").
+    public func keepWarm() throws {
+        _ = try transcribeChunk(Engine.oneSecondOfSilence[...], mode: .clean, language: "en")
+    }
+
+    private static let oneSecondOfSilence = [Float](repeating: 0, count: 16000)
+
     /// Chunk texts join with a space, except in languages written without spaces between words.
     private static func separator(_ language: String) -> String { language == "zh" || language == "ja" ? "" : " " }
 

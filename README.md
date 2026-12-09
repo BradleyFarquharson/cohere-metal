@@ -83,7 +83,7 @@ The model has two halves: an encoder that reads the whole clip at once, and a de
 
 ### Latency after idle
 
-Apple GPUs lower their clocks after a few seconds of idle. The first clip after a pause can take 47 to 180 ms instead of 15 ms (`cohere-metal idlebench`). For dictation, transcribe one second of silence every 200 ms while the person is speaking. That keeps the clocks up, so the real transcription is fast when they stop talking (19 to 24 ms in the same test).
+Apple GPUs lower their clocks after a few seconds of idle. The first clip after a pause can take 47 to 180 ms instead of 15 ms (`cohere-metal idlebench`). For dictation, call `engine.keepWarm()` every 200 ms while the person is speaking. It runs the model on a second of silence (`transcribe` itself skips silent audio), which keeps the clocks up, so the real transcription is fast when they stop talking (19 to 24 ms in the same test).
 
 ## The Neural Engine encoder
 

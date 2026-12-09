@@ -270,8 +270,8 @@ do {
 
     case "idlebench":
         // idlebench <audio> [gap s] [n]: one run after each idle gap. The GPU lowers its clocks after a few idle seconds,
-        // so the first run after a pause is slower. COHERE_HEARTBEAT=<ms> transcribes 1 s of silence that often during
-        // the gap, which keeps the clocks up (see README, "Latency after idle").
+        // so the first run after a pause is slower. COHERE_HEARTBEAT=<ms> calls keepWarm() (the model on 1 s of silence)
+        // that often during the gap, which keeps the clocks up (see README, "Latency after idle").
         guard args.count > 1 else { fail(usage) }
         let engine = try loadedEngine().engine
         let audio = try readAudio(args[1])
@@ -279,12 +279,11 @@ do {
         let n = args.count > 3 ? Int(args[3]) ?? 6 : 6
         _ = try engine.transcribe(audio)
         let beat = Double(ProcessInfo.processInfo.environment["COHERE_HEARTBEAT"] ?? "0")! / 1000
-        let silence = [Float](repeating: 0, count: 16000)
         for _ in 0..<n {
             if beat > 0 {
                 let until = Date().addingTimeInterval(gap)
                 while Date() < until {
-                    _ = try engine.transcribe(silence)
+                    try engine.keepWarm()
                     Thread.sleep(forTimeInterval: beat)
                 }
             } else {

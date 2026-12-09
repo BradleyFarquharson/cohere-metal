@@ -59,7 +59,7 @@ public final class Engine {
     let x, xn, h, qkv, ah, g, g2, enc: MTLBuffer
     let encCosSin, decCosSin: MTLBuffer
     // decoder buffers
-    let crossKV, crossKVW, crossKNW, xd, dqkv, dah, dq, dh, logits, cacheK, cacheV, tokens, state, indirectArgs: MTLBuffer
+    let crossKV, crossKNW, xd, dqkv, dah, dq, dh, logits, cacheK, cacheV, tokens, state, indirectArgs: MTLBuffer
     /// Decoder rows fed per step at most (Kernels.metal MAX_ROWS): the first step feeds the whole prompt.
     static let maxRows = 8
     // The decoder's matrices re-packed at load (see quantizeDecoder), when the bundle stores fp16 decoder weights.
@@ -161,15 +161,11 @@ public final class Engine {
         g2 = bp(maxT3 * D * 2)
         enc = bp(maxT3 * D * 2)
         crossKV = bp(L * maxT3 * 2 * DD * 2)
-        let ckvW = b(L * 2 * DD * D * 2)
         let cknW = b(L * cfg.decoder.head_dim * 4)
         for i in 0..<L {
-            memcpy(ckvW.contents().advanced(by: i * 2 * DD * D * 2),
-                   model.buffer.contents().advanced(by: model.offset("dec.\(i).cross.kv.w")), 2 * DD * D * 2)
             memcpy(cknW.contents().advanced(by: i * cfg.decoder.head_dim * 4),
                    model.buffer.contents().advanced(by: model.offset("dec.\(i).cross.kn")), cfg.decoder.head_dim * 4)
         }
-        crossKVW = ckvW
         crossKNW = cknW
         let R = Engine.maxRows
         xd = bp(R * DD * 4)
@@ -401,13 +397,24 @@ public final class Engine {
         let crossKV: GemmMat
     }
 
+    /// New exports already store the decoder layers' K/V matrices back-to-back. Only older layouts need a copy.
+    static func copyInterleavedCrossKV(_ weights: MTLBuffer, offsets: [Int], layerBytes: Int) throws -> MTLBuffer? {
+        if zip(offsets, offsets.dropFirst()).allSatisfy({ $1 - $0 == layerBytes }) { return nil }
+        guard let copy = weights.device.makeBuffer(length: offsets.count * layerBytes, options: .storageModeShared)
+        else { throw EngineError.badModel("could not allocate cross-attention weights") }
+        for (layer, offset) in offsets.enumerated() {
+            memcpy(copy.contents().advanced(by: layer * layerBytes), weights.contents().advanced(by: offset), layerBytes)
+        }
+        return copy
+    }
+
     private func resolveEncoder(subConv0W: Int, subDw1W: Int, subDw2W: Int, encDwW: [Int]) throws -> EncoderRefs {
         let c = cfg.encoder, D = c.dim, F = c.ffn, dc = cfg.decoder, DD = dc.dim
-        func gmat(_ wt: String?, wBuf: MTLBuffer? = nil, _ bias: String?, N: Int, K: Int, epi: Epi) throws -> GemmMat {
+        func gmat(_ wt: String, copy: MTLBuffer? = nil, _ bias: String?, N: Int, K: Int, epi: Epi) throws -> GemmMat {
             let paired = epi == .swiglu || epi == .glu
             let hasBias = bias != nil
-            let isQ8 = wt.flatMap { model.entries[$0]?.dtype == "i8" } ?? false
-            let scaleOff = (isQ8 && wt != nil) ? model.offset(wt! + ".s") : -1
+            let isQ8 = model.entries[wt]?.dtype == "i8"
+            let scaleOff = isQ8 ? model.offset(wt + ".s") : -1
             let prefix = isQ8 ? "gemm_q8" : "gemm"
             func makeOp(_ M: Int) throws -> GemmOp {
                 if let sk = Engine.gemmSplitK(profile: gpu.profile, isQ8: isQ8, M: M, N: N, K: K, epi: epi) {
@@ -419,7 +426,7 @@ public final class Engine {
                 let p = try gpu.pipeline("\(prefix)_\(t.0)x\(t.1)_\(t.2)", ints: [0: epi.rawValue], bools: [1: hasBias])
                 return .single(p, tm: t.0, tn: t.1, sgs: t.2)
             }
-            return GemmMat(wBuf: wBuf ?? model.buffer, w: wt.map { model.offset($0) } ?? 0,
+            return GemmMat(wBuf: copy ?? model.buffer, w: copy == nil ? model.offset(wt) : 0,
                            b: bias.map { model.offset($0) } ?? 0, s: scaleOff,
                            opXS: try makeOp(38), opS: try makeOp(75), opM: try makeOp(138), opML: try makeOp(213), opL: try makeOp(400), opXL: try makeOp(4600))
         }
@@ -443,6 +450,8 @@ public final class Engine {
                 convDwW: encDwW[i],
                 convDwB: model.offset(o + "conv.dw.b"))
         }
+        let kvOffsets = (0..<dc.layers).map { model.offset("dec.\($0).cross.kv.w") }
+        let kvCopy = try Self.copyInterleavedCrossKV(model.buffer, offsets: kvOffsets, layerBytes: 2 * DD * D * 2)
         return EncoderRefs(
             melFrames: try gpu.pipeline("mel_frames"),
             melStats: try gpu.pipeline("mel_stats"),
@@ -466,7 +475,7 @@ public final class Engine {
             subOut: try gmat("sub.out.w", "sub.out.b", N: D, K: 4096, epi: .float),
             encOutNorm: model.offset("enc.out_norm"),
             layers: layers,
-            crossKV: try gmat(nil, wBuf: crossKVW, nil, N: dc.layers * 2 * DD, K: D, epi: .store))
+            crossKV: try gmat("dec.0.cross.kv.w", copy: kvCopy, nil, N: dc.layers * 2 * DD, K: D, epi: .store))
     }
 
     // MARK: - public API

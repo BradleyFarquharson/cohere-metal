@@ -15,8 +15,7 @@ What changes on the way (all exact up to rounding, checked by reference.py):
   - the decoder's cross-attention K and V absorb the encoder->decoder projection (no bias, so the product is exact);
   - the timestamp heads' convolutions are laid out as [out, tap * in], so each runs as one matrix multiply.
 
-The timestamp heads' tensors come after every other tensor, so the offsets of the others don't move: a bundle made by
-an older export.py has the same weights.bin up to them, and an older engine reads a new bundle unchanged.
+The index names each tensor, so older engines can read the new weight order without a format change.
 
 Needs the packages in tools/requirements.txt.
 """
@@ -177,6 +176,10 @@ def main() -> None:
 
     # --- decoder
     bridge = sd["model.multi_modal_projector.linear.weight"]  # [1024, 768]
+    # The encoder uses all layers' cross K/V as one matrix. Store them together in layer order.
+    for i in range(dec_cfg.num_hidden_layers):
+        x = f"model.decoder.layers.{i}.encoder_attn."
+        put(f"dec.{i}.cross.kv.w", torch.cat([sd[x + "k_proj.weight"] @ bridge, sd[x + "v_proj.weight"] @ bridge]), "f16")
     embed_w = sd["model.decoder.embed_tokens.weight"]
     head_w = sd["proj_out.weight"]
     put("dec.embed", embed_w, "f16")  # [16384, 1024], kept fp16 for token embedding lookups
@@ -193,7 +196,6 @@ def main() -> None:
         put(o + "self.kn", sd[a + "k_norm.weight"], "f32")
         x = p + "encoder_attn."
         put(o + "cross.q.w", sd[x + "q_proj.weight"], dec_dtype("cross-q"))
-        put(o + "cross.kv.w", torch.cat([sd[x + "k_proj.weight"] @ bridge, sd[x + "v_proj.weight"] @ bridge]), "f16")  # [2048, 768]
         put(o + "cross.o.w", sd[x + "o_proj.weight"], dec_dtype("cross-o"))
         put(o + "cross.qn", sd[x + "q_norm.weight"], "f32")
         put(o + "cross.kn", sd[x + "k_norm.weight"], "f32")

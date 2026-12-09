@@ -269,19 +269,25 @@ do {
 
     case "gemmbench":
         // Checks and times the sequence matrix multiply (encoder) for each tile and shape.
+        // Pass "quick" for representative shapes, "q8" to benchmark native Metal 4 int8 encoder GEMM.
         let gpu = try GPU()
         let quick = args.dropFirst().contains("quick")
-        let m256 = quick ? [608, 4600] : [608, 1200, 4600]
-        for M in m256 {
-            try GemmProbe.run(gpu: gpu, M: M, N: 256, K: 256, epi: 3)
+        let q8 = args.dropFirst().contains("q8")
+        if !q8 {
+            let m256 = quick ? [608, 4600] : [608, 1200, 4600]
+            for M in m256 {
+                try GemmProbe.run(gpu: gpu, M: M, N: 256, K: 256, epi: 3)
+            }
         }
         let mEnc = quick ? [38, 75, 269] : [38, 65, 75, 138, 269, 397]
-        let shapes: [(Int, Int, Int32)] = quick
-            ? [(768, 4096, 5), (2304, 768, 1), (768, 2304, 4), (2304, 768, 0), (768, 768, 2), (768, 768, 4), (8192, 768, 0)]
-            : [(768, 4096, 5), (2304, 768, 1), (768, 2304, 4), (2304, 768, 0), (768, 768, 2), (768, 768, 4), (768, 768, 5), (2048, 768, 0), (8192, 768, 0)]
+        let shapes: [(Int, Int, Int32)] = q8
+            ? [(2304, 768, 1), (768, 2304, 4), (2304, 768, 0), (768, 768, 2), (768, 768, 4), (768, 768, 5)]
+            : quick
+                ? [(768, 4096, 5), (2304, 768, 1), (768, 2304, 4), (2304, 768, 0), (768, 768, 2), (768, 768, 4), (8192, 768, 0)]
+                : [(768, 4096, 5), (2304, 768, 1), (768, 2304, 4), (2304, 768, 0), (768, 768, 2), (768, 768, 4), (768, 768, 5), (2048, 768, 0), (8192, 768, 0)]
         for M in mEnc {
             for (N, K, epi) in shapes {
-                try GemmProbe.run(gpu: gpu, M: M, N: N, K: K, epi: epi)
+                try GemmProbe.run(gpu: gpu, M: M, N: N, K: K, epi: epi, q8: q8)
             }
         }
 

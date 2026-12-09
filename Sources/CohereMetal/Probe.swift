@@ -13,7 +13,7 @@ public enum GemmProbe {
 
     public static let splitKTiles = [(8, 32, 2), (8, 64, 2), (16, 32, 1), (16, 32, 2), (16, 64, 2), (16, 64, 4), (32, 32, 2)]
 
-    public static func run(gpu: GPU, M: Int, N: Int, K: Int, epi: Int32 = 5, iterations: Int = 48) throws {
+    public static func run(gpu: GPU, M: Int, N: Int, K: Int, epi: Int32 = 5, iterations: Int = 48, q8: Bool = false) throws {
         let paired = epi == 1 || epi == 2
         let rows = paired ? 2 * N : N
         var x = [Float](repeating: 0, count: M * K), w = [Float](repeating: 0, count: rows * K)
@@ -22,12 +22,39 @@ public enum GemmProbe {
         for i in w.indices { w[i] = Float.random(in: -0.05...0.05, using: &rng) }
         let xh = x.map { Float16($0) }, wh = w.map { Float16($0) }
         let bx = gpu.device.makeBuffer(bytes: xh, length: xh.count * 2, options: .storageModeShared)!
-        let copies = max(2, 160_000_000 / (wh.count * 2))
-        let pool = (0..<copies).map { _ in gpu.device.makeBuffer(bytes: wh, length: wh.count * 2, options: .storageModeShared)! }
+        var scales = [Float](repeating: 1, count: rows)
+        var wq = [Int8]()
+        let pool: [MTLBuffer]
+        let wr: [Float]
+        if q8 {
+            wq = [Int8](repeating: 0, count: rows * K)
+            var deq = [Float](repeating: 0, count: rows * K)
+            for r in 0..<rows {
+                var mx: Float = 0
+                for k in 0..<K { mx = max(mx, abs(w[r * K + k])) }
+                let s = mx > 0 ? mx / 127.0 : 0.0
+                let inv = mx > 0 ? 127.0 / mx : 0.0
+                scales[r] = s
+                for k in 0..<K {
+                    let q = Int8(max(-127, min(127, Int((w[r * K + k] * inv).rounded()))))
+                    wq[r * K + k] = q
+                    deq[r * K + k] = Float(q) * s
+                }
+            }
+            let copies = max(2, 160_000_000 / max(wq.count, 1))
+            pool = (0..<copies).map { _ in gpu.device.makeBuffer(bytes: wq, length: wq.count, options: .storageModeShared)! }
+            wr = deq
+        } else {
+            let copies = max(2, 160_000_000 / (wh.count * 2))
+            pool = (0..<copies).map { _ in gpu.device.makeBuffer(bytes: wh, length: wh.count * 2, options: .storageModeShared)! }
+            wr = wh.map { Float($0) }
+        }
+        let copies = pool.count
+        let bs = gpu.device.makeBuffer(bytes: scales, length: scales.count * 4, options: .storageModeShared)!
         let bb = gpu.buffer(bytes: rows * 4)
         let by = gpu.buffer(bytes: M * N * 4)
         var params = (Int32(M), Int32(N), Int32(K), Float(1))
-        let xr = xh.map { Float($0) }, wr = wh.map { Float($0) }
+        let xr = xh.map { Float($0) }
         var ref = [Float](repeating: 0, count: M * N)
         var ref2 = [Float](repeating: 0, count: paired ? M * N : 0)
         if epi == 5 || paired {
@@ -45,10 +72,11 @@ public enum GemmProbe {
                 }
             }
         }
-        var line = String(format: "M=%4d N=%4d K=%4d %@:", M, N, K, paired ? "paired" : "")
+        var line = String(format: "%@M=%4d N=%4d K=%4d %@:", q8 ? "[Q8] " : "", M, N, K, paired ? "paired" : "")
+        let prefix = q8 ? "gemm_q8" : "gemm"
         var results: [(String, Double)] = []
         for (tm, tn, g) in tiles {
-            let pipe = try gpu.pipeline("gemm_\(tm)x\(tn)_\(g)", ints: [0: epi], bools: [1: false])
+            let pipe = try gpu.pipeline("\(prefix)_\(tm)x\(tn)_\(g)", ints: [0: epi], bools: [1: false])
             func encode(_ enc: MTLComputeCommandEncoder, _ wb: MTLBuffer) {
                 enc.setComputePipelineState(pipe)
                 enc.setBuffer(bx, offset: 0, index: 0)
@@ -56,6 +84,7 @@ public enum GemmProbe {
                 enc.setBuffer(bb, offset: 0, index: 2)
                 enc.setBuffer(by, offset: 0, index: 3)
                 enc.setBytes(&params, length: 16, index: 4)
+                if q8 { enc.setBuffer(bs, offset: 0, index: 5) }
                 enc.dispatchThreadgroups(MTLSize(width: (N + tn - 1) / tn, height: (M + tm - 1) / tm, depth: 1),
                                          threadsPerThreadgroup: MTLSize(width: 32 * g, height: 1, depth: 1))
             }
@@ -78,7 +107,7 @@ public enum GemmProbe {
                 // Again with the residual epilogue (out += y) into zeros: a tile whose output elements are held by more
                 // than one simdgroup adds them twice and the adds race, which a plain store (the same value written
                 // twice) hides. Such a tile must never serve a residual multiply.
-                let check = try gpu.pipeline("gemm_\(tm)x\(tn)_\(g)", ints: [0: 4], bools: [1: false])
+                let check = try gpu.pipeline("\(prefix)_\(tm)x\(tn)_\(g)", ints: [0: 4], bools: [1: false])
                 memset(by.contents(), 0, M * N * 4)
                 let cb = gpu.queue.makeCommandBuffer()!
                 let e = cb.makeComputeCommandEncoder()!
@@ -88,6 +117,7 @@ public enum GemmProbe {
                 e.setBuffer(bb, offset: 0, index: 2)
                 e.setBuffer(by, offset: 0, index: 3)
                 e.setBytes(&params, length: 16, index: 4)
+                if q8 { e.setBuffer(bs, offset: 0, index: 5) }
                 e.dispatchThreadgroups(MTLSize(width: (N + tn - 1) / tn, height: (M + tm - 1) / tm, depth: 1),
                                        threadsPerThreadgroup: MTLSize(width: 32 * g, height: 1, depth: 1))
                 e.endEncoding(); cb.commit(); cb.waitUntilCompleted()
@@ -116,10 +146,10 @@ public enum GemmProbe {
             let bPart = gpu.buffer(bytes: 4 * M * rows * 4)
             for sk in [2, 4] {
                 var skBest = Double.infinity, skName = ""
-                let pRed = try gpu.pipeline("gemm_splitk\(sk)_reduce", ints: [0: epi], bools: [1: false])
+                let pRed = try gpu.pipeline("gemm_splitk\(sk)_reduce", ints: [0: epi], bools: [1: false, 8: q8])
                 for (tm, tn, g) in splitKTiles {
                     if sk == 4 && tm == 32 { continue }
-                    guard let pSplit = try? gpu.pipeline("gemm_splitk\(sk)_\(tm)x\(tn)_\(g)", ints: [0: epi], bools: [1: false]) else { continue }
+                    guard let pSplit = try? gpu.pipeline("\(prefix)_splitk\(sk)_\(tm)x\(tn)_\(g)", ints: [0: epi], bools: [1: false]) else { continue }
                     func encodeSK(_ enc: MTLComputeCommandEncoder, _ wb: MTLBuffer) {
                         enc.setComputePipelineState(pSplit)
                         enc.setBuffer(bx, offset: 0, index: 0); enc.setBuffer(wb, offset: 0, index: 1)
@@ -129,6 +159,7 @@ public enum GemmProbe {
                         enc.setComputePipelineState(pRed)
                         enc.setBuffer(bPart, offset: 0, index: 0); enc.setBuffer(bb, offset: 0, index: 1)
                         enc.setBuffer(by, offset: 0, index: 2); enc.setBytes(&params, length: 16, index: 3)
+                        enc.setBuffer(bs, offset: 0, index: 4)
                         enc.dispatchThreads(MTLSize(width: N / 4, height: M, depth: 1),
                                             threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
                     }

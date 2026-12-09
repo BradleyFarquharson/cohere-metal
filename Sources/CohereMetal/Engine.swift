@@ -1,3 +1,4 @@
+import Accelerate
 import Foundation
 import Metal
 
@@ -396,13 +397,100 @@ public final class Engine {
         let chunks = audio.count <= limit ? [audio[...]] : Engine.split(audio, config: cfg.mel)
         var texts: [String] = []
         for chunk in chunks {
-            let (text, t) = try transcribeChunk(chunk, mode: mode, language: language)
+            let (text, t) = try transcribeGuarded(chunk, mode: mode, language: language, depth: 0)
             timing.mel += t.mel; timing.encoder += t.encoder; timing.decoder += t.decoder
             timing.tokens += t.tokens; timing.steps += t.steps; timing.cpuEncode += t.cpuEncode
             if !text.isEmpty { texts.append(text) }
         }
         let sep = (language == "zh" || language == "ja") ? "" : " "
         return (texts.joined(separator: sep), timing)
+    }
+
+    private static let silencePeakThreshold: Float = 1e-3  // -60 dBFS
+    private static let minRecoverySplitSamples = 4 * 16000
+    private static let maxRecoveryDepth = 2
+
+    private static func peakAmplitude(_ samples: ArraySlice<Float>) -> Float {
+        guard !samples.isEmpty else { return 0 }
+        var peak: Float = 0
+        samples.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            vDSP_maxmgv(base, 1, &peak, vDSP_Length(buf.count))
+        }
+        return peak
+    }
+
+    /// Detects autoregressive repetition loops (e.g. a 1–4 word phrase repeating ≥ 5 times in a row,
+    /// or a 1–8 word n-gram repeating enough to dominate the decoded window).
+    public static func hasLoop(_ text: String) -> Bool {
+        let words = text.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "'" }).map(String.init)
+        guard words.count >= 10 else { return false }
+        for span in 1...4 where words.count >= span * 5 {
+            var run = 1
+            var i = span
+            while i + span <= words.count {
+                if words[i..<(i + span)] == words[(i - span)..<i] {
+                    run += 1
+                    if run >= 5 { return true }
+                    i += span
+                } else {
+                    run = 1
+                    i += 1
+                }
+            }
+        }
+        for span in 2...min(8, words.count / 3) {
+            var counts: [String: Int] = [:]
+            var maxCount = 0
+            for i in 0...(words.count - span) {
+                let key = words[i..<(i + span)].joined(separator: " ")
+                let c = (counts[key] ?? 0) + 1
+                counts[key] = c
+                if c > maxCount { maxCount = c }
+            }
+            if maxCount >= 4 && maxCount * span * 2 >= words.count { return true }
+        }
+        return false
+    }
+
+    /// Finds the lowest-energy cut point near the midpoint of `chunk` for loop/cap recovery.
+    private static func quietMidpoint(_ chunk: ArraySlice<Float>, win: Int) -> Int {
+        let base = chunk.startIndex, count = chunk.count
+        let mid = base + count / 2
+        let halfSearch = min(count / 4, 2 * 16000)
+        let start = max(base + count / 4, mid - halfSearch)
+        let end = min(base + count - count / 4, mid + halfSearch)
+        guard end - start > win else { return mid }
+        var best = Float.infinity, split = mid
+        var i = start
+        while i + win <= end {
+            var e: Float = 0
+            for j in 0..<win { let v = chunk[i + j]; e += v * v }
+            if e < best { best = e; split = i + win / 2 }
+            i += win
+        }
+        return split
+    }
+
+    private func transcribeGuarded(_ chunk: ArraySlice<Float>, mode: Mode, language: String, depth: Int) throws -> (String, Timing) {
+        guard Self.peakAmplitude(chunk) >= Self.silencePeakThreshold else { return ("", Timing()) }
+        let (text, t, hitCap) = try transcribeChunk(chunk, mode: mode, language: language)
+        let looped = !text.isEmpty && Self.hasLoop(text)
+        if (hitCap || looped), depth < Self.maxRecoveryDepth, chunk.count >= 2 * Self.minRecoverySplitSamples {
+            let cut = Self.quietMidpoint(chunk, win: cfg.mel.min_energy_window)
+            let (leftText, leftT) = try transcribeGuarded(chunk[chunk.startIndex..<cut], mode: mode, language: language, depth: depth + 1)
+            let (rightText, rightT) = try transcribeGuarded(chunk[cut..<chunk.endIndex], mode: mode, language: language, depth: depth + 1)
+            var total = t
+            total.mel += leftT.mel + rightT.mel
+            total.encoder += leftT.encoder + rightT.encoder
+            total.decoder += leftT.decoder + rightT.decoder
+            total.cpuEncode += leftT.cpuEncode + rightT.cpuEncode
+            total.tokens = leftT.tokens + rightT.tokens
+            total.steps += leftT.steps + rightT.steps
+            let combined = [leftText, rightText].filter { !$0.isEmpty }.joined(separator: " ")
+            return (combined, total)
+        }
+        return (text, t)
     }
 
     /// Splits long audio at its quietest point near each 35 s boundary, as Cohere's feature extractor does.
@@ -440,11 +528,11 @@ public final class Engine {
 
     // MARK: - one chunk
 
-    private func transcribeChunk(_ audio: ArraySlice<Float>, mode: Mode, language: String) throws -> (String, Timing) {
+    private func transcribeChunk(_ audio: ArraySlice<Float>, mode: Mode, language: String) throws -> (String, Timing, Bool) {
         var timing = Timing()
         let t0 = Date()
         let T = audio.count / cfg.mel.hop  // the frames the extractor keeps
-        guard T >= 2 else { return ("", timing) }
+        guard T >= 2 else { return ("", timing, false) }
         let T1 = (T - 1) / 2 + 1, T2 = (T1 - 1) / 2 + 1, T3 = (T2 - 1) / 2 + 1
         audio.withUnsafeBytes { _ = memcpy(audioBuf.contents(), $0.baseAddress!, $0.count) }
         timing.mel = Date().timeIntervalSince(t0)  // the copy; the features themselves are made on the GPU
@@ -493,11 +581,13 @@ public final class Engine {
         let end = Date()
         timing.encoder = cb.gpuEndTime - cb.gpuStartTime  // GPU time of the encoder
         timing.decoder = end.timeIntervalSince(t1) - timing.encoder
+        let reachedEOS = st[1] != 0
         let count = Int(st[0]) + 2
         let ids = (prompt.count..<min(count, maxLen)).map { Int(tok[$0]) }
+        let hitCap = !reachedEOS && ids.count >= maxSteps
         timing.tokens = ids.count
         timing.steps = encodedSteps
-        return (detok.decode(ids), timing)
+        return (detok.decode(ids), timing, hitCap)
     }
 
     // MARK: - encoding helpers

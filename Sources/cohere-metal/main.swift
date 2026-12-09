@@ -13,6 +13,9 @@ cohere-metal: Cohere Transcribe 2.0 and Nano on the Mac's GPU.
       --srt and --vtt print subtitles made from the word times.
       --compact runs the 200 MB model made by tools/build_compact.sh (no word times yet). $COHERE_METAL_COMPACT does the same.
       --beam takes a second look at uncertain words: a little more accurate, slower on hard clips (no word times yet).
+  cohere-metal align [--language <code>] [--timing] [--srt | --vtt] [--] <audio> <text>
+      Force-aligns an existing transcript to an audio clip (<= 35 s) without running the decoder.
+      The text may start with a dash ("- Hello there."); after -- nothing is read as an option.
   cohere-metal eval --manifest m.jsonl --out r.jsonl [--language <code>|auto] [--verbatim] [--timestamps] [--compact <dir>] [--beam]
       Transcribes every clip in a manifest ({"id", "wav"} per line) and writes {"id", "hyp", "proc_s"} per line,
       plus r.jsonl.meta.json. Used by bench/librispeech.sh. --timestamps adds "words": [[text, start, end], ...].
@@ -39,6 +42,36 @@ func option(_ name: String, in args: [String]) -> String? {
     return args[i + 1]
 }
 
+/// The `align` command's arguments (everything after the word "align"): its options, then the audio path and the
+/// transcript. Only align's own flags are options, so transcript text that starts with a dash stays text, and
+/// nothing after `--` is an option. Returns nil when the audio path or the text is missing, or when something that
+/// looks like an option comes before the audio path.
+func parseAlignArguments(_ args: [String])
+    -> (audio: String, text: String, language: String?, timing: Bool, subtitles: String?)? {
+    var positional: [String] = []
+    var language: String?, timing = false, subtitles: String?
+    var optionsEnded = false
+    var idx = 0
+    while idx < args.count {
+        let a = args[idx]
+        idx += 1
+        if !optionsEnded {
+            switch a {
+            case "--": optionsEnded = true; continue
+            case "--language", "-l":
+                guard idx < args.count else { return nil }
+                language = args[idx].lowercased(); idx += 1; continue
+            case "--timing": timing = true; continue
+            case "--srt", "--vtt": if subtitles != "srt" { subtitles = String(a.dropFirst(2)) }; continue
+            default: if positional.isEmpty && a.hasPrefix("-") { return nil }  // an unknown option, not an audio path
+            }
+        }
+        positional.append(a)
+    }
+    guard positional.count >= 2 else { return nil }
+    return (positional[0], positional.dropFirst().joined(separator: " "), language, timing, subtitles)
+}
+
 func chipName() -> String {
     var size = 0
     sysctlbyname("machdep.cpu.brand_string", nil, &size, nil, 0)
@@ -58,7 +91,8 @@ let language: String = (option("--language", in: args) ?? option("-l", in: args)
 let subtitles = args.contains("--srt") ? "srt" : args.contains("--vtt") ? "vtt" : nil
 let timestamps = args.contains("--timestamps") || subtitles != nil
 // COHERE_METAL_INT4: decoder roles kept at 4 bits ("all", the default; "none" for an all-int8 decoder; or a comma list
-// of Engine.Role names). The encoder always runs in fp16.
+// of Engine.Role names). It applies to decoder matrices the bundle stores as fp16; a bundle exported with them already
+// quantized runs them as stored (see Engine.int4Roles).
 let int4: Set<Engine.Role> = {
     let v = ProcessInfo.processInfo.environment["COHERE_METAL_INT4"] ?? "all"
     if v == "all" { return Set(Engine.Role.allCases) }
@@ -162,6 +196,33 @@ do {
                              Double(audio.count) / 16000, (t.total + result.alignSeconds) * 1000, t.encoder * 1000,
                              t.decoder * 1000, t.tokens) + (timestamps ? String(format: "; aligning words %.2f ms", result.alignSeconds * 1000) : ""))
             }
+        }
+
+    case "align":
+        // align reads its own options: the global ones above scan every argument, transcript text included.
+        guard let parsed = parseAlignArguments(Array(args.dropFirst())) else { fail(usage) }
+        let transcriptText = parsed.text, subtitles = parsed.subtitles
+        let engine = try Engine(int4: int4, encoder: encoderBackend)
+        let audio = try readAudio(parsed.audio)
+        let aligned = try engine.align(audio, text: transcriptText, language: parsed.language ?? "en")
+        if let subtitles {
+            print(Subtitles.render(aligned.words, format: subtitles), terminator: "")
+        } else {
+            var json: [String: Any] = [
+                "text": transcriptText,
+                "words": aligned.words.map { ["text": $0.text, "start": $0.start, "end": $0.end] },
+            ]
+            if let error = aligned.alignmentError { json["alignment_error"] = error }
+            let data = try JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys])
+            print(String(decoding: data, as: UTF8.self))
+        }
+        if parsed.timing {
+            // Wall-clock, like transcribe --timing: the encoder + heads pass from the first command encoded to the
+            // GPU finishing, then matching the words on the CPU.
+            let t = aligned.timing
+            fail0(String(format: "  %.1f s of audio aligned in %.2f ms (encoder + heads %.2f ms, %.2f ms of it encoding commands; matching words %.2f ms)",
+                         Double(audio.count) / 16000, (t.total + aligned.alignSeconds) * 1000,
+                         t.encoder * 1000, t.cpuEncode * 1000, aligned.alignSeconds * 1000))
         }
 
     case "bench":
@@ -335,7 +396,10 @@ do {
         let meta: [String: Any] = [
             "engine": "cohere-metal", "model": engine.model.config.model, "mode": mode.rawValue, "language": language, "timestamps": timestamps,
             "encoder": encoderBackend.rawValue,
-            "int4": int4.count == Engine.Role.allCases.count ? "all" : int4.map(\.rawValue).sorted().joined(separator: ","),
+            // what ran, not what COHERE_METAL_INT4 asked for: a bundle with quantized weights runs them as stored
+            "int4": engine.int4Roles.count == Engine.Role.allCases.count ? "all"
+                : engine.int4Roles.isEmpty ? "none" : engine.int4Roles.map(\.rawValue).sorted().joined(separator: ","),
+            "encoder_weights": engine.encoderWeights,
             "load_s": loadS, "ready_s": readyS, "clips": clips.count, "failed": failed, "audio_s": audioS, "proc_s": procS,
             "chip": chipName(), "macos": ProcessInfo.processInfo.operatingSystemVersionString,
             "timing": "wall clock around Engine.transcribe on 16 kHz samples in memory (features + GPU + detokenize)",
@@ -388,19 +452,35 @@ do {
 
     case "gemmbench":
         // Checks and times the sequence matrix multiply (encoder) for each tile and shape.
+        // Pass "quick" for representative shapes, "q8" to benchmark native Metal 4 int8 encoder GEMM.
         let gpu = try GPU()
+        if args.dropFirst().contains("residual") {
+            // gemmbench residual: the tiles that add an output element twice under the residual epilogue on this GPU.
+            // None of them may serve a residual multiply (GemmProbe.residualAddsOnce, Engine.gemmTile).
+            for q8 in [false, true] {
+                let bad = try GemmProbe.tiles.filter { try !GemmProbe.residualAddsOnce(gpu: gpu, tile: $0, q8: q8) }
+                print("\(gpu.device.name), \(q8 ? "int8" : "fp16") weights: "
+                      + (bad.isEmpty ? "every tile adds once" : "add twice: " + bad.map { "\($0.0)x\($0.1)/\($0.2)" }.joined(separator: " ")))
+            }
+            break
+        }
         let quick = args.dropFirst().contains("quick")
-        let m256 = quick ? [608, 4600] : [608, 1200, 4600]
-        for M in m256 {
-            try GemmProbe.run(gpu: gpu, M: M, N: 256, K: 256, epi: 3)
+        let q8 = args.dropFirst().contains("q8")
+        if !q8 {
+            let m256 = quick ? [608, 4600] : [608, 1200, 4600]
+            for M in m256 {
+                try GemmProbe.run(gpu: gpu, M: M, N: 256, K: 256, epi: 3)
+            }
         }
         let mEnc = quick ? [38, 75, 269] : [38, 65, 75, 138, 269, 397]
-        let shapes: [(Int, Int, Int32)] = quick
-            ? [(768, 4096, 5), (2304, 768, 1), (768, 2304, 4), (2304, 768, 0), (768, 768, 2), (768, 768, 4), (8192, 768, 0)]
-            : [(768, 4096, 5), (2304, 768, 1), (768, 2304, 4), (2304, 768, 0), (768, 768, 2), (768, 768, 4), (768, 768, 5), (2048, 768, 0), (8192, 768, 0)]
+        let shapes: [(Int, Int, Int32)] = q8
+            ? [(2304, 768, 1), (768, 2304, 4), (2304, 768, 0), (768, 768, 2), (768, 768, 4), (768, 768, 5)]
+            : quick
+                ? [(768, 4096, 5), (2304, 768, 1), (768, 2304, 4), (2304, 768, 0), (768, 768, 2), (768, 768, 4), (8192, 768, 0)]
+                : [(768, 4096, 5), (2304, 768, 1), (768, 2304, 4), (2304, 768, 0), (768, 768, 2), (768, 768, 4), (768, 768, 5), (2048, 768, 0), (8192, 768, 0)]
         for M in mEnc {
             for (N, K, epi) in shapes {
-                try GemmProbe.run(gpu: gpu, M: M, N: N, K: K, epi: epi)
+                try GemmProbe.run(gpu: gpu, M: M, N: N, K: K, epi: epi, q8: q8)
             }
         }
 

@@ -74,32 +74,84 @@ extension Model {
 
         // Every tensor must lie inside weights.bin, aligned, with a type the engine knows. Extra tensors are allowed.
         for (name, entry) in entries {
-            let size: Int
+            let bytes: Int
             switch entry.dtype {
-            case "f32": size = 4
-            case "f16": size = 2
-            default: throw fail("\(name) has unknown type \(entry.dtype)")
-            }
-            var bytes = size
-            for dim in entry.shape {
-                guard dim > 0 else { throw fail("\(name) has a dimension of \(dim)") }
-                let (product, overflow) = bytes.multipliedReportingOverflow(by: dim)
+            case "f32", "f16", "i8":
+                let size = entry.dtype == "f32" ? 4 : entry.dtype == "f16" ? 2 : 1
+                var prod = size
+                for dim in entry.shape {
+                    guard dim > 0 else { throw fail("\(name) has a dimension of \(dim)") }
+                    let (next, overflow) = prod.multipliedReportingOverflow(by: dim)
+                    guard !overflow else { throw fail("\(name) is too large") }
+                    prod = next
+                }
+                bytes = prod
+            case "q4":
+                guard entry.shape.count == 2, entry.shape[0] > 0, entry.shape[1] > 0, entry.shape[1] % 32 == 0 else {
+                    throw fail("\(name) has invalid q4 shape \(entry.shape)")
+                }
+                let (elems, overflow) = entry.shape[0].multipliedReportingOverflow(by: entry.shape[1] / 2)
                 guard !overflow else { throw fail("\(name) is too large") }
-                bytes = product
+                bytes = elems
+            default:
+                throw fail("\(name) has unknown type \(entry.dtype)")
             }
             let (end, overflow) = entry.offset.addingReportingOverflow(bytes)
             guard entry.offset >= 0, entry.offset % 4 == 0, !overflow, end <= fileLength
             else { throw fail("\(name) lies outside weights.bin (offset \(entry.offset), \(bytes) bytes, file \(fileLength) bytes)") }
         }
 
+        func checkQuantScale(_ name: String, entry: Entry) throws {
+            let sName = name + ".s"
+            guard let sEntry = entries[sName] else { throw fail("missing scale tensor \(sName)") }
+            if entry.dtype == "i8" {
+                guard sEntry.dtype == "f32", sEntry.shape == [entry.shape[0]] else {
+                    throw fail("\(sName) is \(sEntry.dtype) \(sEntry.shape), expected f32 [\([entry.shape[0]][0])]")
+                }
+            } else if entry.dtype == "q4" {
+                let wantShape = [entry.shape[0], entry.shape[1] / 32, 2]
+                guard sEntry.dtype == "f16", sEntry.shape == wantShape else {
+                    throw fail("\(sName) is \(sEntry.dtype) \(sEntry.shape), expected f16 \(wantShape)")
+                }
+            }
+        }
+
         // Every tensor the engine reads must be there, with the shape and type it reads it as.
         for (pattern, want) in Layout.tensors(e, d) {
             let layers = pattern.hasPrefix("enc.N.") ? e.layers : pattern.hasPrefix("dec.N.") ? d.layers : 1
+            let allowEncQ8 = pattern.hasPrefix("enc.N.") && want.dtype == "f16"
+            let allowDecQuant = pattern.hasPrefix("dec.N.") && want.dtype == "f16" && !pattern.hasSuffix("cross.kv.w")
+            var layer0Type = ""
             for layer in 0..<layers {
                 let name = layers == 1 && !pattern.contains(".N.") ? pattern : pattern.replacingOccurrences(of: ".N.", with: ".\(layer).")
                 guard let entry = entries[name] else { throw fail("missing tensor \(name)") }
-                guard entry.shape == want.shape, entry.dtype == want.dtype
+                let dtypeOK = entry.dtype == want.dtype
+                    || (allowEncQ8 && entry.dtype == "i8")
+                    || (allowDecQuant && (entry.dtype == "i8" || entry.dtype == "q4"))
+                guard entry.shape == want.shape, dtypeOK
                 else { throw fail("\(name) is \(entry.dtype) \(entry.shape), expected \(want.dtype) \(want.shape)") }
+                if entry.dtype == "i8" || entry.dtype == "q4" {
+                    try checkQuantScale(name, entry: entry)
+                }
+                // A decoder matrix must be stored the same way in every layer. The engine sizes each step's dispatches
+                // once, from layer 0 (Engine.initIndirectArgs), and int8 and 4-bit matrices cover different numbers of
+                // rows per threadgroup: a layer stored differently would have only some of its rows computed.
+                if allowDecQuant {
+                    if layer == 0 { layer0Type = entry.dtype }
+                    guard entry.dtype == layer0Type
+                    else { throw fail("\(name) is \(entry.dtype) but layer 0 stores this matrix as \(layer0Type); every decoder layer must store it the same way") }
+                }
+            }
+        }
+
+        // Optional untied or pre-quantized output head (`dec.head.w`): when absent, `dec.embed` is used.
+        if let headEntry = entries["dec.head.w"] {
+            let wantShape = [d.vocab, d.dim]
+            guard headEntry.shape == wantShape, ["f16", "i8", "q4"].contains(headEntry.dtype) else {
+                throw fail("dec.head.w is \(headEntry.dtype) \(headEntry.shape), expected f16/i8/q4 \(wantShape)")
+            }
+            if headEntry.dtype == "i8" || headEntry.dtype == "q4" {
+                try checkQuantScale("dec.head.w", entry: headEntry)
             }
         }
     }

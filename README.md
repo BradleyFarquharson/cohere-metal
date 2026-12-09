@@ -61,11 +61,14 @@ The same GPU engine also runs [Cohere Transcribe 2.0 (2.15B)](https://huggingfac
 COHERE_METAL_DIR="$HOME/.cache/cohere-metal/full" .build/release/cohere-metal transcribe recording.m4a
 ```
 
-In Swift, pass the exported directory to `Engine(folder:)`. The text weights occupy one 4.27 GB Metal buffer (just under 4 GiB). Word timestamps, the Neural Engine encoder and the compact bundle below are Nano-only. The accuracy and speed tables on this page describe Nano, not the 2.15B model.
+In Swift, pass the exported directory to `Engine(folder:)`. The default fp16 text weights occupy one 4.27 GB Metal buffer (just under 4 GiB). Word timestamps, forced alignment, the Neural Engine encoder and the separate 200 MB compact model are Nano-only. The accuracy and speed tables on this page describe Nano, not the 2.15B model.
 
-## The 200 MB model
+## Smaller models
 
-There's also a smaller version of the model: a 210 MB file instead of 913 MB, using a quarter of the GPU memory. On clean speech it's as accurate as Cohere's own code; on noisy speech it makes about 1 more error in 1,000 words. It's opt-in; the standard Nano model stays the default.
+Two smaller versions of Nano are opt-in; standard Nano stays the default.
+
+- **The 8-bit model** (485 MB) stores the encoder at 8 bits and the decoder at 4. It's as accurate as standard Nano, uses about half the GPU memory, and keeps word timestamps.
+- **The 200 MB model** (210 MB) stores the encoder at 3 bits. It uses a quarter of the GPU memory. On clean speech it's as accurate as Cohere's own code; on noisy speech it makes about 1 more error in 1,000 words.
 
 LibriSpeech, clean mode, scored the same way as the table above:
 
@@ -73,19 +76,29 @@ LibriSpeech, clean mode, scored the same way as the table above:
 |---|---|---|---|---|
 | Cohere's PyTorch code (bf16) | 912 MB | | 1.83% | 3.46% |
 | cohere-metal, standard Nano | 913 MB | 1,042 MB | 1.82% | 3.45% |
+| **cohere-metal, 8-bit model** | **485 MB** | **589 MB** | **1.82%** | **3.47%** |
 | **cohere-metal, 200 MB model** | **210 MB** | **254 MB** | **1.84%** | 3.56% |
 | **200 MB model with `--beam`** | **210 MB** | **286 MB** | **1.83%** | 3.52% |
 
 - test-other is LibriSpeech's harder set: 2,939 clips, 5.3 hours of noisier, less clear speech.
-- **Speed.** On test-clean the 200 MB model ran at 398x real time and Cohere's PyTorch code at 62x. An 87-second recording takes 172 ms against the standard Nano model's 163 ms, about 5% slower. These were measured with other apps running, so treat them as rough.
-- **Load time.** 0.06 s.
+- **Speed.** On test-clean the 8-bit model ran at 431x real time, standard Nano at 397x, the 200 MB model at 377x and Cohere's PyTorch code at 62x. On an 87-second recording the 8-bit model is about as fast as standard Nano, and the 200 MB model about 5% slower. These were measured with other apps running, so treat them as rough.
+- **Load time.** 0.07 s for the 8-bit model and 0.06 s for the 200 MB one.
 - `--beam` takes a second look at words the model is unsure of, on about a quarter of clips. It gains a little accuracy and halves the speed (206x on test-clean).
-- Word timestamps need the standard Nano model for now.
-- `--beam` works with the standard Nano model too: 1.79% on test-clean and 3.42% on test-other, a little better than Cohere's code.
+- Word timestamps work with the 8-bit model, within 10 ms of standard Nano's on 2,197 of 2,199 words. The 200 MB model doesn't have them yet.
+- `--beam` works with standard Nano too: 1.79% on test-clean and 3.42% on test-other, a little better than Cohere's code.
 
-### Build it
+### Build them
 
-You need the standard Nano model first (see Quick start). Then:
+The 8-bit model comes from the same export as standard Nano, with two options:
+
+```bash
+.venv/bin/python tools/export.py --encoder-quant q8 --decoder-quant q4 --out ~/.cache/cohere-metal/nano-q8q4
+COHERE_METAL_DIR=~/.cache/cohere-metal/nano-q8q4 .build/release/cohere-metal transcribe recording.m4a
+```
+
+From Swift, pass its folder: `Engine(folder: URL(fileURLWithPath: path))`. The Neural Engine export works from it too.
+
+For the 200 MB model you need standard Nano first (see Quick start). Then:
 
 ```bash
 .venv/bin/pip install -r tools/requirements.txt   # adds scipy, if your .venv is older
@@ -97,11 +110,11 @@ The script downloads LibriSpeech dev-clean (337 MB) the first time and takes abo
 
 From Swift, use `CompactEngine(folder:)` in place of `Engine()`. It has the same `transcribe` call, plus `transcribeBeam`.
 
-### How it's made smaller
+### How the 200 MB model is made smaller
 
 - **Encoder at 3 bits.** Each encoder weight matrix is rotated with a Walsh-Hadamard transform, which spreads out the few unusually large weights, then rounded to 3 bits in groups of 64. The rounding uses GPTQ, which makes up for each column's error in the columns still to come, guided by how the encoder's inputs look on real speech.
-- **Unpacked on the fly.** Just before each matrix multiply, a kernel unpacks that matrix into a 12 MB scratch buffer small enough to stay in the chip's cache. The multiply then runs on the same fp16 tensor-op kernels as the standard Nano model.
-- **Decoder at 4 bits.** The standard Nano model already runs its decoder at 4 bits; here the 4-bit copy is the only one stored, and the output layer shares the token embedding's copy.
+- **Unpacked on the fly.** Just before each matrix multiply, a kernel unpacks that matrix into a 12 MB scratch buffer small enough to stay in the chip's cache. The multiply then runs on the same fp16 tensor-op kernels as standard Nano.
+- **Decoder at 4 bits.** Standard Nano already runs its decoder at 4 bits; here the 4-bit copy is the only one stored, and the output layer shares the token embedding's copy.
 
 `tools/export_compact.py` can also write 2-bit and ternary (-1, 0, +1) encoders. They're smaller but noticeably less accurate: in our tests a ternary model was 121 MB and scored 2.6% on test-clean.
 
@@ -121,6 +134,15 @@ let (raw, _) = try engine.transcribe(samples, mode: .verbatim)
 
 An `Engine` handles one transcription at a time. Make one when your app starts and keep it.
 
+For Swift Concurrency apps, `CohereTranscriber` wraps `Engine` in an actor with serialized GPU access, automatic keep-warm while speaking, and explicit `unload()` / `load()` memory management:
+
+```swift
+let transcriber = try CohereTranscriber()
+await transcriber.startKeepingWarm()                        // call while the person is speaking
+let result = try await transcriber.transcribe(samples, language: "en")
+await transcriber.stopKeepingWarm()
+```
+
 ## Word timestamps
 
 The model times every word itself, at 10 ms resolution, with two small heads on the encoder: a CTC head that finds each word, and a boundary head that places its start and end. They read the same encoder pass that transcribes, so there's no second model and no second pass.
@@ -128,11 +150,15 @@ The model times every word itself, at 10 ms resolution, with two small heads on 
 ```bash
 .build/release/cohere-metal transcribe --timestamps meeting.m4a   # JSON: {"text", "words": [{"text", "start", "end"}, ...]}
 .build/release/cohere-metal transcribe --srt meeting.m4a          # or --vtt: subtitles from the word times
+.build/release/cohere-metal align meeting.m4a "Known transcript." # forced alignment without running the decoder
 ```
 
 ```swift
 let result = try engine.transcribe(samples, timestamps: true)
 for word in result.words { print(word.text, word.start, word.end) }  // seconds from the start of the audio
+
+// Or force-align an existing transcript directly (encoder + alignment heads only):
+let aligned = try engine.align(samples, text: "Known transcript.", language: "en")
 ```
 
 The times match Cohere's own code (transformers' `align_word_timestamps`), in fp32. On 52 LibriSpeech clips (2,198 words, from 2 s to 107 s, three of them long enough to be split into chunks), the engine's starts and ends differ from transformers' by **0.02 ms on average**: 4,366 of 4,372 land on the very same 10 ms frame, and the other six are one or two frames away. (The comparison pairs the words both transcripts share; 45 of the 52 transcripts are word for word the same, and the rest differ by a word or so, as fp16 and fp32 can.) The engine ports transformers' alignment step by step, and each step gives the Python's answers exactly: the heads' tokenizer on 157,368 words, torchaudio's forced alignment and the boundary placement on 2,000 random cases each, ties included. Words made only of punctuation get no time, as in transformers.
@@ -197,9 +223,10 @@ One row of the CTC head that times words (`aux_ctc.heads.8`, the row for the Gre
 ## Limits
 
 - **Languages.** The export builds prompts for all 14 of the model's languages and `auto` (`--language de`, or `language: "de"` in Swift). Accuracy is measured on English only; German, French and Japanese were spot-checked. Word timestamps split words at spaces, so they work for every language but Chinese and Japanese, which transformers times token by token.
-- **Timestamps for its own transcripts only.** The model can also time a transcript you already have (forced alignment); the engine doesn't offer that yet.
+- **Forced alignment length.** `Engine.align` aligns single clips up to 35 s directly (longer recordings should be split first).
 - **No streaming.** It transcribes whole clips. At these speeds you can re-run on the growing clip if you want live text.
-- **Tested on one Mac**, an M5 Pro. Other Apple Silicon chips that run macOS 26 should work. M5 chips get their own encoder tile sizes, which make long recordings about 10% faster there; other chips keep the original ones.
+- **Measured on an M5 Pro.** Every number in this README comes from one M5 Pro. The encoder's tile sizes are tuned separately for M3 and M4 chips and for M5 chips, each with a small-GPU and a large-GPU table; contributors measured them on an M3 Ultra, M4 Pro, M5 Pro, M5 Max and M5 Ultra. `COHERE_METAL_PROFILE=apple9-compact` (or `apple9-wide`, `apple10-compact`, `apple10-wide`) overrides the detected one.
+- **iPhone and iPad.** The package builds for iOS and iPadOS 26, and a contributor ran it on an iPhone with an A20 Pro. It hasn't been tested on other devices.
 
 ## Layout
 
@@ -210,7 +237,7 @@ Sources/cohere-metal/   the CLI
 tools/export.py         Hugging Face model -> weights.bin + index.json + vocab.json + alignment.json
 tools/reference.py      fp32 PyTorch reference over the exported weights
 tools/export_coreml.py  the optional Neural Engine encoder -> encoder.mlmodelc (see "The Neural Engine encoder")
-tools/build_compact.sh  the 200 MB model (see "The 200 MB model"): calibrate, then tools/export_compact.py;
+tools/build_compact.sh  the 200 MB model (see "Smaller models"): calibrate, then tools/export_compact.py;
                         it runs in CompactEngine.swift + Compact.metal
 bench/                  LibriSpeech download, runners and scoring
 ```

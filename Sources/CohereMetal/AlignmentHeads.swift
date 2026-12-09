@@ -37,12 +37,15 @@ final class AlignmentHeads {
     private let ctcW, ctcB, encW, encB, sub, melW, melB, clsW, clsB: Int
 
     init(gpu: GPU, model: Model) throws {
+        guard model.config.encoder.dim == 768 else {
+            throw EngineError.badModel("word timestamps and forced alignment support Nano only")
+        }
         guard let align = try JSONDecoder().decode(Index.self, from: Data(contentsOf: model.folder.appendingPathComponent("index.json"))).config.align,
               model.entries["align.ctc.w"] != nil else {
             throw EngineError.badModel("this export has no word timestamp heads; run tools/export.py again")
         }
         guard align.hidden == 256, align.kernel == 5, align.subsampling == 8, align.dilations.count == 4,
-              model.config.encoder.dim == 768, model.config.mel.bins == 128 else {
+              model.config.mel.bins == 128 else {
             throw EngineError.badModel("the word timestamp heads have a shape the kernels don't expect")
         }
         config = align

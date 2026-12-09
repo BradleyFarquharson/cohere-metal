@@ -2,14 +2,14 @@ import Foundation
 
 extension Engine {
     /// A word and when it was said, in seconds from the start of the audio (10 ms steps).
-    public struct Word: Equatable, Codable {
+    public struct Word: Equatable, Codable, Sendable {
         public let text: String
         public let start: Double
         public let end: Double
     }
 
     /// A transcript with every word's start and end.
-    public struct Transcript {
+    public struct Transcript: Sendable {
         public let text: String
         /// Each word of `text` that has letters or digits, in order (words of punctuation alone have no time).
         public let words: [Word]
@@ -32,9 +32,6 @@ extension Engine {
             let (text, timing) = try transcribe(audio, mode: mode, language: language)
             return Transcript(text: text, words: [], timing: timing, alignSeconds: 0, alignmentError: nil)
         }
-        guard model.config.encoder.dim == 768 else {
-            throw EngineError.badModel("word timestamps support Nano only; transcribe the 2.15B model without timestamps")
-        }
         guard language != "zh" && language != "ja" else {
             throw EngineError.badModel("word timestamps for '\(language)' aren't supported yet (Chinese and Japanese are timed by token).")
         }
@@ -53,6 +50,36 @@ extension Engine {
         }
         return Transcript(text: out.texts.joined(separator: Engine.separator(language)), words: out.words, timing: out.timing,
                           alignSeconds: out.alignSeconds, alignmentError: out.errors.isEmpty ? nil : out.errors.joined(separator: " "))
+    }
+
+    /// Force-aligns an existing transcript `text` to a single audio clip (up to 35 s, 16 kHz mono float samples) using
+    /// the model's word timestamp heads. Skips the decoder completely, so only the GPU encoder and alignment heads run.
+    public func align(_ audio: [Float], text: String, language: String = "en") throws
+        -> (words: [Word], timing: Timing, alignSeconds: Double, alignmentError: String?) {
+        guard language != "zh" && language != "ja" else {
+            throw EngineError.badModel("word timestamps for '\(language)' aren't supported yet (Chinese and Japanese are timed by token).")
+        }
+        let maxSamples = Int((model.config.mel.max_clip_s * 16000).rounded())
+        guard audio.count <= maxSamples else {
+            throw EngineError.badModel("forced alignment supports clips up to \(Int(model.config.mel.max_clip_s)) s (got \(String(format: "%.1f", Double(audio.count) / 16000)) s)")
+        }
+        if alignment == nil {
+            alignment = (try AlignmentHeads(gpu: gpu, model: model), try AlignmentTokenizer(folder: model.folder))
+        }
+        let (heads, tokenizer) = alignment!
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              Engine.peakAmplitude(audio[...]) >= Engine.silencePeakThreshold else {
+            return ([], Timing(), 0, nil)
+        }
+        let (T, T3, timing) = try encodeForAlignment(audio[...], heads: heads)
+        guard T >= 2 else { return ([], timing, 0, nil) }
+        let start = Date()
+        let (timed, error) = WordTimes.align(text: text, tokenizer: tokenizer, heads: heads, T: T, T3: T3)
+        let alignSeconds = Date().timeIntervalSince(start)
+        let hop = model.config.mel.hop
+        func seconds(_ frame: Int) -> Double { (Double(frame * hop) / 16000 * 100).rounded() / 100 }
+        let words = timed.map { Word(text: $0.text, start: seconds($0.start), end: seconds($0.end)) }
+        return (words, timing, alignSeconds, error)
     }
 
     private struct Timed {

@@ -36,6 +36,8 @@ using namespace mpp::tensor_ops;
 
 constant int EPI [[function_constant(0)]];
 constant bool HAS_BIAS [[function_constant(1)]];
+constant bool HAS_SCALE [[function_constant(8)]];
+constant bool HAS_SCALE_ = is_function_constant_defined(HAS_SCALE) ? HAS_SCALE : false;
 constant int EPI_STORE = 0, EPI_SWIGLU = 1, EPI_GLU = 2, EPI_SILU = 3, EPI_RESIDUAL = 4, EPI_FLOAT = 5, EPI_ARGMAX = 6;
 
 struct GemmParams {
@@ -163,6 +165,126 @@ template [[host_name("gemm_128x64_8")]] kernel void gemm<128, 64, 8>(device cons
 template [[host_name("gemm_128x128_8")]] kernel void gemm<128, 128, 8>(device const half *, device const half *,
     device const float *, device void *, constant GemmParams &, uint2);
 
+// Native Metal 4 int8 sequence matrix multiply: Y[M, N] = (X_half[M, K] · W_i8[N, K]ᵀ) * rowScale[n] + bias[n].
+// Uses hardware half x int8_t -> float matmul2d so encoder weights take half the memory and bandwidth with one
+// epilogue multiply for per-row dequantization.
+template <int TM, int TN, int NSG>
+kernel void gemm_q8(device const half *X [[buffer(0)]],
+                    device const int8_t *W [[buffer(1)]],
+                    device const float *bias [[buffer(2)]],
+                    device void *out [[buffer(3)]],
+                    constant GemmParams &p [[buffer(4)]],
+                    device const float *rowScale [[buffer(5)]],
+                    uint2 tg [[threadgroup_position_in_grid]])
+{
+    const bool paired = EPI == EPI_SWIGLU || EPI == EPI_GLU;
+    const int m0 = tg.y * TM, n0 = tg.x * TN;
+
+    auto tX = tensor<device half, dextents<int32_t, 2>, tensor_inline>((device half *)X, dextents<int32_t, 2>(p.K, p.M));
+    auto tW = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>((device int8_t *)W,
+                                                                         dextents<int32_t, 2>(p.K, paired ? 2 * p.N : p.N));
+    constexpr auto desc = matmul2d_descriptor(TM, TN, static_cast<int>(dynamic_extent), false, true, false);
+    matmul2d<desc, execution_simdgroups<NSG>> op;
+
+    auto mX = tX.slice(0, m0);
+    auto mW = tW.slice(0, n0);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(mX), decltype(mW), float>();
+    op.run(mX, mW, acc);
+
+    const bool inside = (m0 + TM <= p.M) && (n0 + TN <= p.N);
+
+    if (paired) {
+        auto mW2 = tW.slice(0, n0 + p.N);
+        auto acc2 = op.template get_destination_cooperative_tensor<decltype(mX), decltype(mW2), float>();
+        op.run(mX, mW2, acc2);
+        device half *Y = (device half *)out;
+        _Pragma("unroll")
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+            if (!acc.is_valid_element(i)) continue;
+            auto idx = acc.get_multidimensional_index(i);
+            int n = n0 + idx[0], m = m0 + idx[1];
+            if (!inside && (n >= p.N || m >= p.M)) continue;
+            float a = acc[i] * rowScale[n], b = acc2[i] * rowScale[n + p.N];
+            if (HAS_BIAS) { a += bias[n]; b += bias[n + p.N]; }
+            Y[m * p.N + n] = half(EPI == EPI_SWIGLU ? silu(a) * b : a * sigmoid(b));
+        }
+        return;
+    }
+
+    _Pragma("unroll")
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        auto idx = acc.get_multidimensional_index(i);
+        int n = n0 + idx[0], m = m0 + idx[1];
+        if (!inside && (n >= p.N || m >= p.M)) continue;
+        float y = acc[i] * rowScale[n];
+        if (HAS_BIAS) y += bias[n];
+        if (EPI == EPI_RESIDUAL) {
+            device float *R = (device float *)out;
+            R[m * p.N + n] += p.scale * y;
+        } else if (EPI == EPI_FLOAT) {
+            ((device float *)out)[m * p.N + n] = y;
+        } else {
+            ((device half *)out)[m * p.N + n] = half(EPI == EPI_SILU ? silu(y) : y);
+        }
+    }
+}
+
+template [[host_name("gemm_q8_8x32_1")]] kernel void gemm_q8<8, 32, 1>(device const half *, device const int8_t *,
+    device const float *, device void *, constant GemmParams &, device const float *, uint2);
+template [[host_name("gemm_q8_8x32_2")]] kernel void gemm_q8<8, 32, 2>(device const half *, device const int8_t *,
+    device const float *, device void *, constant GemmParams &, device const float *, uint2);
+template [[host_name("gemm_q8_8x64_2")]] kernel void gemm_q8<8, 64, 2>(device const half *, device const int8_t *,
+    device const float *, device void *, constant GemmParams &, device const float *, uint2);
+template [[host_name("gemm_q8_8x64_4")]] kernel void gemm_q8<8, 64, 4>(device const half *, device const int8_t *,
+    device const float *, device void *, constant GemmParams &, device const float *, uint2);
+template [[host_name("gemm_q8_8x128_4")]] kernel void gemm_q8<8, 128, 4>(device const half *, device const int8_t *,
+    device const float *, device void *, constant GemmParams &, device const float *, uint2);
+template [[host_name("gemm_q8_16x32_1")]] kernel void gemm_q8<16, 32, 1>(device const half *, device const int8_t *,
+    device const float *, device void *, constant GemmParams &, device const float *, uint2);
+template [[host_name("gemm_q8_16x64_2")]] kernel void gemm_q8<16, 64, 2>(device const half *, device const int8_t *,
+    device const float *, device void *, constant GemmParams &, device const float *, uint2);
+template [[host_name("gemm_q8_16x128_4")]] kernel void gemm_q8<16, 128, 4>(device const half *, device const int8_t *,
+    device const float *, device void *, constant GemmParams &, device const float *, uint2);
+template [[host_name("gemm_q8_32x32_1")]] kernel void gemm_q8<32, 32, 1>(device const half *, device const int8_t *,
+    device const float *, device void *, constant GemmParams &, device const float *, uint2);
+template [[host_name("gemm_q8_32x64_2")]] kernel void gemm_q8<32, 64, 2>(device const half *, device const int8_t *,
+    device const float *, device void *, constant GemmParams &, device const float *, uint2);
+template [[host_name("gemm_q8_64x32_4")]] kernel void gemm_q8<64, 32, 4>(device const half *, device const int8_t *,
+    device const float *, device void *, constant GemmParams &, device const float *, uint2);
+template [[host_name("gemm_q8_32x32_4")]] kernel void gemm_q8<32, 32, 4>(device const half *, device const int8_t *,
+    device const float *, device void *, constant GemmParams &, device const float *, uint2);
+template [[host_name("gemm_q8_32x64_4")]] kernel void gemm_q8<32, 64, 4>(device const half *, device const int8_t *,
+    device const float *, device void *, constant GemmParams &, device const float *, uint2);
+template [[host_name("gemm_q8_64x64_4")]] kernel void gemm_q8<64, 64, 4>(device const half *, device const int8_t *,
+    device const float *, device void *, constant GemmParams &, device const float *, uint2);
+template [[host_name("gemm_q8_128x64_4")]] kernel void gemm_q8<128, 64, 4>(device const half *, device const int8_t *,
+    device const float *, device void *, constant GemmParams &, device const float *, uint2);
+template [[host_name("gemm_q8_16x32_4")]] kernel void gemm_q8<16, 32, 4>(device const half *, device const int8_t *,
+    device const float *, device void *, constant GemmParams &, device const float *, uint2);
+template [[host_name("gemm_q8_32x16_4")]] kernel void gemm_q8<32, 16, 4>(device const half *, device const int8_t *,
+    device const float *, device void *, constant GemmParams &, device const float *, uint2);
+template [[host_name("gemm_q8_16x64_4")]] kernel void gemm_q8<16, 64, 4>(device const half *, device const int8_t *,
+    device const float *, device void *, constant GemmParams &, device const float *, uint2);
+template [[host_name("gemm_q8_32x32_2")]] kernel void gemm_q8<32, 32, 2>(device const half *, device const int8_t *,
+    device const float *, device void *, constant GemmParams &, device const float *, uint2);
+template [[host_name("gemm_q8_64x32_2")]] kernel void gemm_q8<64, 32, 2>(device const half *, device const int8_t *,
+    device const float *, device void *, constant GemmParams &, device const float *, uint2);
+template [[host_name("gemm_q8_16x32_2")]] kernel void gemm_q8<16, 32, 2>(device const half *, device const int8_t *,
+    device const float *, device void *, constant GemmParams &, device const float *, uint2);
+template [[host_name("gemm_q8_32x128_4")]] kernel void gemm_q8<32, 128, 4>(device const half *, device const int8_t *,
+    device const float *, device void *, constant GemmParams &, device const float *, uint2);
+template [[host_name("gemm_q8_64x128_4")]] kernel void gemm_q8<64, 128, 4>(device const half *, device const int8_t *,
+    device const float *, device void *, constant GemmParams &, device const float *, uint2);
+template [[host_name("gemm_q8_128x32_4")]] kernel void gemm_q8<128, 32, 4>(device const half *, device const int8_t *,
+    device const float *, device void *, constant GemmParams &, device const float *, uint2);
+template [[host_name("gemm_q8_64x64_8")]] kernel void gemm_q8<64, 64, 8>(device const half *, device const int8_t *,
+    device const float *, device void *, constant GemmParams &, device const float *, uint2);
+template [[host_name("gemm_q8_128x64_8")]] kernel void gemm_q8<128, 64, 8>(device const half *, device const int8_t *,
+    device const float *, device void *, constant GemmParams &, device const float *, uint2);
+template [[host_name("gemm_q8_128x128_8")]] kernel void gemm_q8<128, 128, 8>(device const half *, device const int8_t *,
+    device const float *, device void *, constant GemmParams &, device const float *, uint2);
+
 // (testing RLXD=true as default)
 
 // Split-K partial GEMM: grid.z = SK, writes float[SK, M, N] (or float[2, SK, M, N] when paired)
@@ -221,6 +343,7 @@ kernel void gemm_splitk_reduce(device const float4 *part [[buffer(0)]],
                                device const float4 *bias [[buffer(1)]],
                                device void *out [[buffer(2)]],
                                constant GemmParams &p [[buffer(3)]],
+                               device const float4 *rowScale [[buffer(4)]],
                                uint2 gid [[thread_position_in_grid]])
 {
     const int n4 = gid.x, m = gid.y, N4 = p.N / 4;
@@ -235,6 +358,10 @@ kernel void gemm_splitk_reduce(device const float4 *part [[buffer(0)]],
             a += part[s * stride + idx];
             b += part[(SK + s) * stride + idx];
         }
+        if (HAS_SCALE_) {
+            a *= rowScale[n4];
+            b *= rowScale[n4 + N4];
+        }
         if (HAS_BIAS) {
             a += bias[n4];
             b += bias[n4 + N4];
@@ -246,11 +373,62 @@ kernel void gemm_splitk_reduce(device const float4 *part [[buffer(0)]],
     float4 y = part[idx];
     _Pragma("unroll")
     for (int s = 1; s < SK; ++s) y += part[s * stride + idx];
+    if (HAS_SCALE_) y *= rowScale[n4];
     if (HAS_BIAS) y += bias[n4];
     if (EPI == EPI_RESIDUAL) ((device float4 *)out)[idx] += p.scale * y;
     else if (EPI == EPI_FLOAT) ((device float4 *)out)[idx] = y;
     else if (EPI == EPI_SILU) ((device half4 *)out)[idx] = half4(y / (1.0f + exp(-y)));
     else ((device half4 *)out)[idx] = half4(y);
+}
+
+// Split-K partial GEMM for int8 weights: scales are applied once in gemm_splitk_reduce when HAS_SCALE=true.
+template <int TM, int TN, int NSG, int SK>
+kernel void gemm_q8_splitk(device const half *X [[buffer(0)]],
+                           device const int8_t *W [[buffer(1)]],
+                           device float *part [[buffer(2)]],
+                           constant GemmParams &p [[buffer(3)]],
+                           uint3 tg [[threadgroup_position_in_grid]])
+{
+    const bool paired = EPI == EPI_SWIGLU || EPI == EPI_GLU;
+    const int m0 = tg.y * TM, n0 = tg.x * TN, sk = tg.z;
+    const int kChunk = ((p.K / SK) + 15) / 16 * 16;
+    const int k0 = sk * kChunk;
+    const int kLen = min(kChunk, p.K - k0);
+    if (kLen <= 0) return;
+
+    auto tX = tensor<device half, dextents<int32_t, 2>, tensor_inline>((device half *)X + k0, dextents<int32_t, 2>(kLen, p.M), array<int32_t, 2>{1, p.K});
+    auto tW = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>((device int8_t *)W + k0, dextents<int32_t, 2>(kLen, paired ? 2 * p.N : p.N), array<int32_t, 2>{1, p.K});
+    constexpr auto desc = matmul2d_descriptor(TM, TN, static_cast<int>(dynamic_extent), false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<NSG>> op;
+
+    auto mX = tX.slice(0, m0);
+    auto mW = tW.slice(0, n0);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(mX), decltype(mW), float>();
+    op.run(mX, mW, acc);
+
+    device float *out = part + size_t(sk) * p.M * p.N;
+    const bool inside = (m0 + TM <= p.M) && (n0 + TN <= p.N);
+    _Pragma("unroll")
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        auto idx = acc.get_multidimensional_index(i);
+        int n = n0 + idx[0], m = m0 + idx[1];
+        if (inside || (n < p.N && m < p.M)) out[m * p.N + n] = acc[i];
+    }
+
+    if (paired) {
+        auto mW2 = tW.slice(0, n0 + p.N);
+        auto acc2 = op.template get_destination_cooperative_tensor<decltype(mX), decltype(mW2), float>();
+        op.run(mX, mW2, acc2);
+        device float *out2 = part + size_t(SK + sk) * p.M * p.N;
+        _Pragma("unroll")
+        for (uint16_t i = 0; i < acc2.get_capacity(); ++i) {
+            if (!acc2.is_valid_element(i)) continue;
+            auto idx = acc2.get_multidimensional_index(i);
+            int n = n0 + idx[0], m = m0 + idx[1];
+            if (inside || (n < p.N && m < p.M)) out2[m * p.N + n] = acc2[i];
+        }
+    }
 }
 
 template [[host_name("gemm_splitk2_8x32_2")]] kernel void gemm_splitk<8, 32, 2, 2>(device const half *, device const half *, device float *, constant GemmParams &, uint3);
@@ -260,7 +438,7 @@ template [[host_name("gemm_splitk2_16x32_2")]] kernel void gemm_splitk<16, 32, 2
 template [[host_name("gemm_splitk2_16x64_2")]] kernel void gemm_splitk<16, 64, 2, 2>(device const half *, device const half *, device float *, constant GemmParams &, uint3);
 template [[host_name("gemm_splitk2_16x64_4")]] kernel void gemm_splitk<16, 64, 4, 2>(device const half *, device const half *, device float *, constant GemmParams &, uint3);
 template [[host_name("gemm_splitk2_32x32_2")]] kernel void gemm_splitk<32, 32, 2, 2>(device const half *, device const half *, device float *, constant GemmParams &, uint3);
-template [[host_name("gemm_splitk2_reduce")]] kernel void gemm_splitk_reduce<2>(device const float4 *, device const float4 *, device void *, constant GemmParams &, uint2);
+template [[host_name("gemm_splitk2_reduce")]] kernel void gemm_splitk_reduce<2>(device const float4 *, device const float4 *, device void *, constant GemmParams &, device const float4 *, uint2);
 
 template [[host_name("gemm_splitk4_8x32_2")]] kernel void gemm_splitk<8, 32, 2, 4>(device const half *, device const half *, device float *, constant GemmParams &, uint3);
 template [[host_name("gemm_splitk4_8x64_2")]] kernel void gemm_splitk<8, 64, 2, 4>(device const half *, device const half *, device float *, constant GemmParams &, uint3);
@@ -268,7 +446,22 @@ template [[host_name("gemm_splitk4_16x32_1")]] kernel void gemm_splitk<16, 32, 1
 template [[host_name("gemm_splitk4_16x32_2")]] kernel void gemm_splitk<16, 32, 2, 4>(device const half *, device const half *, device float *, constant GemmParams &, uint3);
 template [[host_name("gemm_splitk4_16x64_2")]] kernel void gemm_splitk<16, 64, 2, 4>(device const half *, device const half *, device float *, constant GemmParams &, uint3);
 template [[host_name("gemm_splitk4_16x64_4")]] kernel void gemm_splitk<16, 64, 4, 4>(device const half *, device const half *, device float *, constant GemmParams &, uint3);
-template [[host_name("gemm_splitk4_reduce")]] kernel void gemm_splitk_reduce<4>(device const float4 *, device const float4 *, device void *, constant GemmParams &, uint2);
+template [[host_name("gemm_splitk4_reduce")]] kernel void gemm_splitk_reduce<4>(device const float4 *, device const float4 *, device void *, constant GemmParams &, device const float4 *, uint2);
+
+template [[host_name("gemm_q8_splitk2_8x32_2")]] kernel void gemm_q8_splitk<8, 32, 2, 2>(device const half *, device const int8_t *, device float *, constant GemmParams &, uint3);
+template [[host_name("gemm_q8_splitk2_8x64_2")]] kernel void gemm_q8_splitk<8, 64, 2, 2>(device const half *, device const int8_t *, device float *, constant GemmParams &, uint3);
+template [[host_name("gemm_q8_splitk2_16x32_1")]] kernel void gemm_q8_splitk<16, 32, 1, 2>(device const half *, device const int8_t *, device float *, constant GemmParams &, uint3);
+template [[host_name("gemm_q8_splitk2_16x32_2")]] kernel void gemm_q8_splitk<16, 32, 2, 2>(device const half *, device const int8_t *, device float *, constant GemmParams &, uint3);
+template [[host_name("gemm_q8_splitk2_16x64_2")]] kernel void gemm_q8_splitk<16, 64, 2, 2>(device const half *, device const int8_t *, device float *, constant GemmParams &, uint3);
+template [[host_name("gemm_q8_splitk2_16x64_4")]] kernel void gemm_q8_splitk<16, 64, 4, 2>(device const half *, device const int8_t *, device float *, constant GemmParams &, uint3);
+template [[host_name("gemm_q8_splitk2_32x32_2")]] kernel void gemm_q8_splitk<32, 32, 2, 2>(device const half *, device const int8_t *, device float *, constant GemmParams &, uint3);
+
+template [[host_name("gemm_q8_splitk4_8x32_2")]] kernel void gemm_q8_splitk<8, 32, 2, 4>(device const half *, device const int8_t *, device float *, constant GemmParams &, uint3);
+template [[host_name("gemm_q8_splitk4_8x64_2")]] kernel void gemm_q8_splitk<8, 64, 2, 4>(device const half *, device const int8_t *, device float *, constant GemmParams &, uint3);
+template [[host_name("gemm_q8_splitk4_16x32_1")]] kernel void gemm_q8_splitk<16, 32, 1, 4>(device const half *, device const int8_t *, device float *, constant GemmParams &, uint3);
+template [[host_name("gemm_q8_splitk4_16x32_2")]] kernel void gemm_q8_splitk<16, 32, 2, 4>(device const half *, device const int8_t *, device float *, constant GemmParams &, uint3);
+template [[host_name("gemm_q8_splitk4_16x64_2")]] kernel void gemm_q8_splitk<16, 64, 2, 4>(device const half *, device const int8_t *, device float *, constant GemmParams &, uint3);
+template [[host_name("gemm_q8_splitk4_16x64_4")]] kernel void gemm_q8_splitk<16, 64, 4, 4>(device const half *, device const int8_t *, device float *, constant GemmParams &, uint3);
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Decoder state, shared by every per-token kernel. The decoder's steps are encoded many at a time without waiting for
@@ -505,19 +698,19 @@ kernel void gemv_q8(device const char *W [[buffer(0)]],
                     for (int half_ = 0; half_ < (paired ? 2 : 1); ++half_) {
                         const int row = row0 + r + half_ * p.N;
                         const uint4 w = *(device const uint4 *)(W + row * p.K + k);
-                        const float d = (dot(float4(as_type<char4>(w.x)), x0) + dot(float4(as_type<char4>(w.y)), x1)
-                                       + dot(float4(as_type<char4>(w.z)), x2) + dot(float4(as_type<char4>(w.w)), x3)) * rowScale[row];
+                        const float d = dot(float4(as_type<char4>(w.x)), x0) + dot(float4(as_type<char4>(w.y)), x1)
+                                      + dot(float4(as_type<char4>(w.z)), x2) + dot(float4(as_type<char4>(w.w)), x3);
                         if (half_ == 0) acc[r][0] += d; else acc2[r][0] += d;
                     }
                 }
             }
-        } else {
-            float sg_s[GV_ROWS], su_s[GV_ROWS];
             _Pragma("unroll")
             for (int r = 0; r < GV_ROWS; ++r) {
-                sg_s[r] = rowScale[row0 + r];
-                if (paired) su_s[r] = rowScale[row0 + r + p.N];
+                if (row0 + r >= p.N) continue;
+                acc[r][0] *= rowScale[row0 + r];
+                if (paired) acc2[r][0] *= rowScale[row0 + r + p.N];
             }
+        } else {
             for (int k = lane * 16; k < p.K; k += 512) {
                 float4 nw0, nw1, nw2, nw3;
                 if (NORM_) {
@@ -546,14 +739,24 @@ kernel void gemv_q8(device const char *W [[buffer(0)]],
                     _Pragma("unroll")
                     for (int r = 0; r < GV_ROWS; ++r) {
                         const uint4 w = wg[r];
-                        acc[r][v] += (dot(float4(as_type<char4>(w.x)), x0) + dot(float4(as_type<char4>(w.y)), x1)
-                                    + dot(float4(as_type<char4>(w.z)), x2) + dot(float4(as_type<char4>(w.w)), x3)) * sg_s[r];
+                        acc[r][v] += dot(float4(as_type<char4>(w.x)), x0) + dot(float4(as_type<char4>(w.y)), x1)
+                                   + dot(float4(as_type<char4>(w.z)), x2) + dot(float4(as_type<char4>(w.w)), x3);
                         if (paired) {
                             const uint4 w2 = wu[r];
-                            acc2[r][v] += (dot(float4(as_type<char4>(w2.x)), x0) + dot(float4(as_type<char4>(w2.y)), x1)
-                                         + dot(float4(as_type<char4>(w2.z)), x2) + dot(float4(as_type<char4>(w2.w)), x3)) * su_s[r];
+                            acc2[r][v] += dot(float4(as_type<char4>(w2.x)), x0) + dot(float4(as_type<char4>(w2.y)), x1)
+                                        + dot(float4(as_type<char4>(w2.z)), x2) + dot(float4(as_type<char4>(w2.w)), x3);
                         }
                     }
+                }
+            }
+            _Pragma("unroll")
+            for (int r = 0; r < GV_ROWS; ++r) {
+                const float sg_s = rowScale[row0 + r];
+                const float su_s = paired ? rowScale[row0 + r + p.N] : 0.0f;
+                for (int v = 0; v < NV; ++v) {
+                    if (v >= M) break;
+                    acc[r][v] *= sg_s;
+                    if (paired) acc2[r][v] *= su_s;
                 }
             }
         }

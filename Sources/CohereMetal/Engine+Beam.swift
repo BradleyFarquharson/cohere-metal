@@ -26,13 +26,15 @@ extension Engine {
         let beamState: [MTLBuffer]
 
         init(engine: Engine) throws {
+            // The beam re-reads the output layer as 4-bit; an int8 head (--decoder-quant q8 or int4: false) isn't supported.
+            guard engine.int4Roles.contains(.head) else { throw EngineError.badModel("--beam needs the decoder's output layer at 4 bits") }
             let gpu = engine.gpu
             let dc = engine.cfg.decoder
             let K = dc.dim
             let pipe = try gpu.pipeline("gemv_q4_r2", ints: [0: Epi.float.rawValue, 7: Int32(K / 32)],
                                         bools: [2: true, 4: true, 5: true, 6: false])
             let tgBytes = (16 * (K / 32 + 1) + K / 32 + 8) * 4
-            headFloat = Mat(q: engine.dec.head.q, s: engine.dec.head.s, pipeline: pipe,
+            headFloat = Mat(wBuf: engine.dec.head.wBuf, q: engine.dec.head.q, s: engine.dec.head.s, pipeline: pipe,
                             perGroup: 16, threads: 256, tgBytes: tgBytes,
                             multiRow: engine.dec.head.multiRow, multiPerGroup: 8, multiThreads: 256)
             decNextMargin = try gpu.pipeline("dec_next_margin")

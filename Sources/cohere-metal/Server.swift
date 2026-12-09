@@ -121,8 +121,8 @@ enum HTTPServer {
 
     private static func handleTranscribe(fd: Int32, req: Request, engine: Engine, defaultLanguage: String, defaultMode: Engine.Mode) {
         do {
-            var lang = req.query["language"] ?? defaultLanguage
-            var mode = req.query["mode"].flatMap(Engine.Mode.init(rawValue:)) ?? defaultMode
+            var lang = req.query["language"]?.lowercased() ?? defaultLanguage
+            var modeText = req.query["mode"]
             var wantTimestamps = parseBool(req.query["timestamps"])
             let formatHint = req.query["format"]?.lowercased()
             var audioBytes = req.body
@@ -144,15 +144,22 @@ enum HTTPServer {
                 if let p = parts.first(where: { $0.name == "language" }), let v = String(data: p.data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty {
                     lang = v.lowercased()
                 }
-                if let p = parts.first(where: { $0.name == "mode" }), let v = String(data: p.data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   let m = Engine.Mode(rawValue: v.lowercased()) {
-                    mode = m
+                if let p = parts.first(where: { $0.name == "mode" }), let v = String(data: p.data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) {
+                    modeText = v
                 }
                 if let p = parts.first(where: { $0.name == "timestamps" }), let v = String(data: p.data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) {
                     wantTimestamps = parseBool(v)
                 }
             }
 
+            var mode = defaultMode
+            if let modeText {
+                guard let m = Engine.Mode(rawValue: modeText.lowercased()) else {
+                    sendError(fd: fd, status: 400, message: "unknown mode '\(modeText)' (use clean or verbatim)")
+                    return
+                }
+                mode = m
+            }
             guard !audioBytes.isEmpty else {
                 sendError(fd: fd, status: 400, message: "empty audio payload")
                 return
@@ -185,7 +192,7 @@ enum HTTPServer {
 
     private static func handleAlign(fd: Int32, req: Request, engine: Engine, defaultLanguage: String) {
         do {
-            var lang = req.query["language"] ?? defaultLanguage
+            var lang = req.query["language"]?.lowercased() ?? defaultLanguage
             var text = req.query["text"] ?? ""
             let formatHint = req.query["format"]?.lowercased()
             var audioBytes = req.body
@@ -385,8 +392,10 @@ enum HTTPServer {
         let qs = target[target.index(after: q)...]
         var params: [String: String] = [:]
         for pair in qs.split(separator: "&") {
-            let kv = pair.split(separator: "=", maxSplits: 1)
+            // omittingEmptySubsequences: false keeps "=v" as ["", "v"], so a pair is never empty
+            let kv = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
             let k = String(kv[0]).removingPercentEncoding ?? String(kv[0])
+            guard !k.isEmpty else { continue }
             let rawV = kv.count > 1 ? String(kv[1]).replacingOccurrences(of: "+", with: " ") : ""
             params[k] = rawV.removingPercentEncoding ?? rawV
         }

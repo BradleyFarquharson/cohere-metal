@@ -165,7 +165,7 @@ curl -s -X POST http://127.0.0.1:8080/v1/audio/align -F file=@clip.wav -F text="
 ```
 
 - **Endpoints.** `GET /health` names the model, chip and GPU profile. `POST /v1/warmup` wakes the GPU clocks after idle (see "Latency after idle"). `POST /v1/audio/transcriptions` takes a multipart `file` plus optional `language`, `mode` (`clean` or `verbatim`) and `timestamps`; it answers with `text`, `timing_ms`, and `words` when asked. `POST /v1/audio/align` takes a `file` and its `text`.
-- **Audio.** Anything macOS can decode, sent as a multipart file or as the raw request body. Raw 16 kHz 16-bit mono PCM works with `Content-Type: audio/pcm`.
+- **Audio.** Anything macOS can decode, sent as a multipart file or as the raw request body. Raw 16 kHz 16-bit mono PCM works with `Content-Type: audio/pcm`, up to 64 MiB per request (about 35 minutes of 16 kHz mono WAV).
 - **Errors.** A failed request answers `{"error": ...}` with a status that says whose fault it was: `400` for a malformed request or audio that can't be decoded, `422` when the engine works but can't do the job as asked (a language the bundle wasn't exported with, word times from the 2.15B model, a clip too long to align), and `500` when the engine or GPU failed.
 - **Scope.** It listens on 127.0.0.1 by default and handles one request at a time, the same as one `Engine`. It has no authentication, so only bind it to another address on a network you trust.
 

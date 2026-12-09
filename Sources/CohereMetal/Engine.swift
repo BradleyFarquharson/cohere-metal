@@ -624,6 +624,9 @@ public final class Engine {
     }
 
     /// Runs only mel + GPU encoder + word timestamp heads (skipping the decoder), for forced alignment of an existing transcript.
+    /// `timing.encoder` is the wall-clock time of that pass, from the first command encoded to the GPU finishing, so
+    /// `timing.total` is the whole call as the caller waits for it (as it is for a transcription, where the decoder's
+    /// share holds the time off the GPU). `timing.cpuEncode` is the part of it spent encoding and submitting commands.
     func encodeForAlignment(_ audio: ArraySlice<Float>, heads: AlignmentHeads) throws -> (T: Int, T3: Int, timing: Timing) {
         var timing = Timing()
         let (T, T1, T2, T3) = frames(audio.count)
@@ -642,7 +645,7 @@ public final class Engine {
         timing.cpuEncode = Date().timeIntervalSince(t1)
         cb.waitUntilCompleted()
         if let error = cb.error { throw error }
-        timing.encoder = cb.gpuEndTime - cb.gpuStartTime
+        timing.encoder = Date().timeIntervalSince(t1)
         return (T, T3, timing)
     }
 

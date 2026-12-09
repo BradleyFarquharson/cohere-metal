@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import json
 import sys
 import tempfile
 import time
@@ -254,6 +255,8 @@ def check(folder: Path, wav: str) -> None:
 
 def main() -> int:
     torch.set_grad_enabled(False)
+    if json.loads((R.DIR / "index.json").read_text())["config"]["encoder"]["dim"] != 768:
+        raise SystemExit("the Neural Engine encoder supports Cohere Transcribe 2.0 Nano only")
     args = sys.argv[1:]
     if "--check" in args:
         check(R.DIR, args[args.index("--check") + 1])

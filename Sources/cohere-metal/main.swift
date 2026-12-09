@@ -3,7 +3,7 @@ import CohereMetal
 import Foundation
 
 let usage = """
-cohere-metal: Cohere Transcribe 2.0 Nano on the Mac's GPU.
+cohere-metal: Cohere Transcribe 2.0 and Nano on the Mac's GPU.
 
   cohere-metal transcribe [--language <code>|auto] [--verbatim] [--timing] [--timestamps | --srt | --vtt] [--compact <dir>] [--beam] <audio>...
       Prints the transcript of each file (any format macOS can read: wav, m4a, mp3, flac, ...).
@@ -107,7 +107,7 @@ do {
         }
         if files.isEmpty { fail(usage) }
         if let compactDir = option("--compact", in: args) ?? ProcessInfo.processInfo.environment["COHERE_METAL_COMPACT"] {
-            if timestamps { fail("--timestamps, --srt and --vtt need the full model; leave out --compact") }
+            if timestamps { fail("--timestamps, --srt and --vtt need the standard Nano bundle; leave out --compact") }
             let ce = try CompactEngine(folder: URL(fileURLWithPath: compactDir, isDirectory: true))
             for path in files {
                 let audio = try readAudio(path)

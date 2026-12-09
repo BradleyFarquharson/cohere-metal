@@ -1,23 +1,20 @@
 import Foundation
 
 /// Checks a bundle before anything reads it. The engine sizes its GPU buffers from the config and reads every tensor at
-/// the offset index.json gives, and the kernels are written for one architecture. So a bundle that is damaged, or made
+/// the offset index.json gives, and the kernels are written for two architectures. So a bundle that is damaged, or made
 /// for another model, could otherwise make the engine read past weights.bin or write past a buffer. Each check here
 /// throws a plain error instead.
 extension Model {
 
-    /// The architecture the Metal kernels are written for: Cohere Transcribe 2.0 Nano.
-    private enum Nano {
+    private enum Layout {
         static let mel = (nFFT: 512, hop: 160, win: 400, bins: 128)
-        static let encoder = (layers: 24, dim: 768, heads: 8, ffn: 2304, convKernel: 9)
-        static let decoder = (layers: 4, dim: 1024, heads: 8, kvHeads: 4, headDim: 128, ffn: 3072, vocab: 16384)
         static let subChannels = 256
 
         /// Every tensor the engine reads, with its shape and type. `N` stands for the layer number.
-        static let tensors: [String: (shape: [Int], dtype: String)] = {
-            let D = encoder.dim, F = encoder.ffn, K = encoder.convKernel, S = subChannels
-            let DD = decoder.dim, H = decoder.headDim, FD = decoder.ffn
-            let qkvDec = (decoder.heads + 2 * decoder.kvHeads) * H
+        static func tensors(_ encoder: Config.Encoder, _ decoder: Config.Decoder) -> [String: (shape: [Int], dtype: String)] {
+            let D = encoder.dim, F = encoder.ffn, K = encoder.conv_kernel, S = subChannels
+            let DD = decoder.dim, H = decoder.head_dim, FD = decoder.ffn
+            let qkvDec = (decoder.heads + 2 * decoder.kv_heads) * H
             return [
                 "mel.filters": ([mel.bins, mel.nFFT / 2 + 1], "f32"), "mel.window": ([mel.win], "f32"),
                 "sub.conv0.w": ([S, 9], "f32"), "sub.conv0.b": ([S], "f32"),
@@ -48,23 +45,23 @@ extension Model {
                 "dec.N.cross.qn": ([H], "f32"), "dec.N.cross.kn": ([H], "f32"),
                 "dec.N.mlp.gu.w": ([2 * FD, DD], "f16"), "dec.N.mlp.down.w": ([DD, FD], "f16"),
             ]
-        }()
+        }
     }
 
     static func check(config c: Config, entries: [String: Entry], fileLength: Int) throws {
-        func fail(_ why: String) -> EngineError { .badModel("index.json: \(why). This engine runs Cohere Transcribe 2.0 Nano bundles made by tools/export.py.") }
+        func fail(_ why: String) -> EngineError { .badModel("index.json: \(why). Expected a Cohere Transcribe 2.0 or Nano bundle from tools/export.py.") }
 
         // The config must describe the architecture the kernels and buffer sizes assume.
         let m = c.mel, e = c.encoder, d = c.decoder
-        guard (m.n_fft, m.hop, m.win, m.bins) == Nano.mel else { throw fail("mel settings differ from Nano's") }
+        guard (m.n_fft, m.hop, m.win, m.bins) == Layout.mel else { throw fail("unsupported mel settings") }
         guard m.max_clip_s > 0, m.max_clip_s <= Engine.maxClipSeconds, m.overlap_s >= 0, m.overlap_s < m.max_clip_s,
               m.min_energy_window > 0, Double(m.min_energy_window) < m.max_clip_s * 16000
         else { throw fail("clip length \(m.max_clip_s) s / overlap \(m.overlap_s) s out of range (at most \(Engine.maxClipSeconds) s)") }
-        guard (e.layers, e.dim, e.heads, e.ffn, e.conv_kernel) == Nano.encoder else { throw fail("encoder shape differs from Nano's") }
-        let nd = Nano.decoder
-        guard (d.layers, d.dim, d.heads, d.kv_heads) == (nd.layers, nd.dim, nd.heads, nd.kvHeads),
-              (d.head_dim, d.ffn, d.vocab) == (nd.headDim, nd.ffn, nd.vocab)
-        else { throw fail("decoder shape differs from Nano's") }
+        let architecture = (e.layers, e.dim, e.ffn, d.layers)
+        guard (architecture == (24, 768, 2304, 4) || architecture == (48, 1280, 3840, 8)),
+              (e.heads, e.conv_kernel) == (8, 9),
+              (d.dim, d.heads, d.kv_heads, d.head_dim, d.ffn, d.vocab) == (1024, 8, 4, 128, 3072, 16384)
+        else { throw fail("unsupported encoder or decoder architecture") }
         guard c.max_length > 0, c.max_length <= d.max_positions else { throw fail("max_length \(c.max_length) out of range") }
         guard (0..<d.vocab).contains(c.eos) else { throw fail("end token \(c.eos) outside the vocabulary") }
         guard !c.prompts.isEmpty else { throw fail("no prompts") }
@@ -96,7 +93,7 @@ extension Model {
         }
 
         // Every tensor the engine reads must be there, with the shape and type it reads it as.
-        for (pattern, want) in Nano.tensors {
+        for (pattern, want) in Layout.tensors(e, d) {
             let layers = pattern.hasPrefix("enc.N.") ? e.layers : pattern.hasPrefix("dec.N.") ? d.layers : 1
             for layer in 0..<layers {
                 let name = layers == 1 && !pattern.contains(".N.") ? pattern : pattern.replacingOccurrences(of: ".N.", with: ".\(layer).")

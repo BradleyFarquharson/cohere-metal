@@ -52,29 +52,40 @@ The CLI reads anything macOS can decode, including wav, m4a, mp3, flac and aiff.
 
 The first run after a build takes a few seconds longer while macOS compiles the kernels for your GPU. After that, loading takes well under a second.
 
+### Use the 2.15B model instead of Nano
+
+The same GPU engine also runs [Cohere Transcribe 2.0 (2.15B)](https://huggingface.co/CohereLabs/cohere-transcribe-2.0). Nano remains the default. To export the larger checkpoint and select it for one run:
+
+```bash
+.venv/bin/python tools/export.py --model-dir CohereLabs/cohere-transcribe-2.0
+COHERE_METAL_DIR="$HOME/.cache/cohere-metal/full" .build/release/cohere-metal transcribe recording.m4a
+```
+
+In Swift, pass the exported directory to `Engine(folder:)`. The text weights occupy one 4.27 GB Metal buffer (just under 4 GiB). Word timestamps, the Neural Engine encoder and the compact bundle below are Nano-only. The accuracy and speed tables on this page describe Nano, not the 2.15B model.
+
 ## The 200 MB model
 
-There's also a smaller version of the model: a 210 MB file instead of 913 MB, using a quarter of the GPU memory. On clean speech it's as accurate as Cohere's own code; on noisy speech it makes about 1 more error in 1,000 words. It's opt-in; the full model stays the default.
+There's also a smaller version of the model: a 210 MB file instead of 913 MB, using a quarter of the GPU memory. On clean speech it's as accurate as Cohere's own code; on noisy speech it makes about 1 more error in 1,000 words. It's opt-in; the standard Nano model stays the default.
 
 LibriSpeech, clean mode, scored the same way as the table above:
 
 | | Model file | GPU memory | test-clean WER | test-other WER |
 |---|---|---|---|---|
 | Cohere's PyTorch code (bf16) | 912 MB | | 1.83% | 3.46% |
-| cohere-metal, full model | 913 MB | 1,042 MB | 1.82% | 3.45% |
+| cohere-metal, standard Nano | 913 MB | 1,042 MB | 1.82% | 3.45% |
 | **cohere-metal, 200 MB model** | **210 MB** | **254 MB** | **1.84%** | 3.56% |
 | **200 MB model with `--beam`** | **210 MB** | **286 MB** | **1.83%** | 3.52% |
 
 - test-other is LibriSpeech's harder set: 2,939 clips, 5.3 hours of noisier, less clear speech.
-- **Speed.** On test-clean the 200 MB model ran at 398x real time and Cohere's PyTorch code at 62x. An 87-second recording takes 172 ms against the full model's 163 ms, about 5% slower. These were measured with other apps running, so treat them as rough.
+- **Speed.** On test-clean the 200 MB model ran at 398x real time and Cohere's PyTorch code at 62x. An 87-second recording takes 172 ms against the standard Nano model's 163 ms, about 5% slower. These were measured with other apps running, so treat them as rough.
 - **Load time.** 0.06 s.
 - `--beam` takes a second look at words the model is unsure of, on about a quarter of clips. It gains a little accuracy and halves the speed (206x on test-clean).
-- Word timestamps need the full model for now.
-- `--beam` works with the full model too: 1.79% on test-clean and 3.42% on test-other, a little better than Cohere's code.
+- Word timestamps need the standard Nano model for now.
+- `--beam` works with the standard Nano model too: 1.79% on test-clean and 3.42% on test-other, a little better than Cohere's code.
 
 ### Build it
 
-You need the full model first (see Quick start). Then:
+You need the standard Nano model first (see Quick start). Then:
 
 ```bash
 .venv/bin/pip install -r tools/requirements.txt   # adds scipy, if your .venv is older
@@ -89,8 +100,8 @@ From Swift, use `CompactEngine(folder:)` in place of `Engine()`. It has the same
 ### How it's made smaller
 
 - **Encoder at 3 bits.** Each encoder weight matrix is rotated with a Walsh-Hadamard transform, which spreads out the few unusually large weights, then rounded to 3 bits in groups of 64. The rounding uses GPTQ, which makes up for each column's error in the columns still to come, guided by how the encoder's inputs look on real speech.
-- **Unpacked on the fly.** Just before each matrix multiply, a kernel unpacks that matrix into a 12 MB scratch buffer small enough to stay in the chip's cache. The multiply then runs on the same fp16 tensor-op kernels as the full model.
-- **Decoder at 4 bits.** The full model already runs its decoder at 4 bits; here the 4-bit copy is the only one stored, and the output layer shares the token embedding's copy.
+- **Unpacked on the fly.** Just before each matrix multiply, a kernel unpacks that matrix into a 12 MB scratch buffer small enough to stay in the chip's cache. The multiply then runs on the same fp16 tensor-op kernels as the standard Nano model.
+- **Decoder at 4 bits.** The standard Nano model already runs its decoder at 4 bits; here the 4-bit copy is the only one stored, and the output layer shares the token embedding's copy.
 
 `tools/export_compact.py` can also write 2-bit and ternary (-1, 0, +1) encoders. They're smaller but noticeably less accurate: in our tests a ternary model was 121 MB and scored 2.6% on test-clean.
 

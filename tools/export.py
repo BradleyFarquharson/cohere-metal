@@ -1,13 +1,13 @@
-"""Exports Cohere Transcribe 2.0 Nano for the Metal engine: one weights file, one index, one vocabulary.
+"""Exports Cohere Transcribe 2.0 and Nano for the Metal engine: one weights file, one index, one vocabulary.
 
-    export.py [--out DIR]        (default ~/.cache/cohere-metal/nano)
+    export.py [--model-dir HF_ID_OR_SNAPSHOT] [--out DIR]   (defaults to Nano)
 
-Downloads the model from Hugging Face on first use (about 0.9 GB, cached in ~/.cache/huggingface) and writes:
+Downloads the model from Hugging Face on first use (cached in ~/.cache/huggingface) and writes:
   weights.bin   every tensor the engine reads, fp16 (norm weights and the mel tables fp32), each at a 16 KiB boundary
                 so the engine can map the file straight into GPU buffers
   index.json    name -> {offset, shape, dtype}, plus the config values the engine needs
   vocab.json    id -> piece, and the ids of special tokens, for the detokenizer
-  alignment.json  the word timestamp head's vocabulary (its own BPE tokenizer, alignment_tokenizer/ on the Hub)
+  alignment.json  (Nano only) the word timestamp head's vocabulary (its own BPE tokenizer, alignment_tokenizer/ on the Hub)
 
 What changes on the way (all exact up to rounding, checked by reference.py):
   - the conv module's BatchNorm folds into the depthwise convolution before it;
@@ -38,7 +38,7 @@ ALIGN = 16384
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model-dir", default=MODEL_ID, help="HF repo id or local snapshot directory")
-    parser.add_argument("--out", type=Path, default=Path.home() / ".cache/cohere-metal/nano")
+    parser.add_argument("--out", type=Path, help="output directory (default: ~/.cache/cohere-metal/nano or full)")
     args = parser.parse_args()
 
     from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
@@ -47,6 +47,16 @@ def main() -> None:
     processor = AutoProcessor.from_pretrained(args.model_dir)
     sd = {k: v.detach().float() for k, v in model.state_dict().items()}
     enc_cfg, dec_cfg = model.config.encoder_config, model.config.decoder_config
+
+    architecture = (enc_cfg.num_hidden_layers, enc_cfg.hidden_size, enc_cfg.intermediate_size, dec_cfg.num_hidden_layers)
+    if architecture == (24, 768, 2304, 4):
+        model_id, bundle = MODEL_ID, "nano"
+    elif architecture == (48, 1280, 3840, 8):
+        model_id, bundle = "CohereLabs/cohere-transcribe-2.0", "full"
+    else:
+        raise ValueError(f"unsupported Cohere encoder/decoder dimensions: {architecture}")
+    if args.out is None:
+        args.out = Path.home() / ".cache/cohere-metal" / bundle
 
     tensors: dict[str, tuple[np.ndarray, str]] = {}
 
@@ -74,9 +84,9 @@ def main() -> None:
     put("sub.dw2.b", sd[p + "layers.5.bias"], "f32")
     put("sub.pw2.w", sd[p + "layers.6.weight"].reshape(256, 256))
     put("sub.pw2.b", sd[p + "layers.6.bias"], "f32")
-    # [768, 4096]. PyTorch flattens (channel, mel_bin) as channel * 16 + bin; the engine keeps activations channel-last,
+    # [encoder width, 4096]. PyTorch flattens (channel, mel_bin) as channel * 16 + bin; the engine keeps activations channel-last,
     # so the columns are reordered to bin * 256 + channel.
-    put("sub.out.w", sd[p + "linear.weight"].reshape(768, 256, 16).permute(0, 2, 1).reshape(768, 4096))
+    put("sub.out.w", sd[p + "linear.weight"].reshape(enc_cfg.hidden_size, 256, 16).permute(0, 2, 1).reshape(enc_cfg.hidden_size, 4096))
     put("sub.out.b", sd[p + "linear.bias"], "f32")
 
     # --- encoder blocks
@@ -134,39 +144,41 @@ def main() -> None:
             put(o + n, sd[p + n + ".weight"], "f32")
     put("dec.norm", sd["model.decoder.norm.weight"], "f32")
 
-    # --- word timestamp heads (README, Word timestamps): appended last, so every tensor above keeps its offset
-    head_cfg = model.config.alignment_head_config
-    a = "alignment_head."
-    ctc = sd[a + f"word_timestamp_head.{head_cfg.word_timestamp_layer}.weight"]  # [classes, 768, 1]
-    # the word timestamp head's classes are the alignment tokenizer's ids; its word-start marker alone is the blank
-    align_tok = processor.alignment_tokenizer
-    blank_id = align_tok.convert_tokens_to_ids(processor.word_start_token)
-    if head_cfg.hidden_act != "gelu" or ctc.shape[0] != head_cfg.vocab_size or blank_id != head_cfg.vocab_size - 1:
-        raise ValueError("unexpected word timestamp head: the engine expects GELU and the blank as the last class")
-    bpe = json.loads(align_tok.backend_tokenizer.to_str())["model"]
-    if bpe["type"] != "BPE" or not bpe["byte_fallback"] or bpe.get("continuing_subword_prefix") or bpe.get("end_of_word_suffix"):
-        raise ValueError("the alignment tokenizer is not the plain byte-fallback BPE the engine implements")
-    put("align.ctc.w", ctc[:, :, 0])
-    put("align.ctc.b", sd[a + f"word_timestamp_head.{head_cfg.word_timestamp_layer}.bias"], "f32")
-    p = a + "projector."
-    put("align.proj.enc.w", sd[p + "encoder_projection.weight"])  # [256, 768]
-    put("align.proj.enc.b", sd[p + "encoder_projection.bias"], "f32")
-    put("align.proj.sub", sd[p + "subframe_embeddings"], "f32")  # [8, 256]
-    mel = sd[p + "mel_projection.weight"]  # [256, 128 mel bins, 5 taps] -> [256, tap * 128 + bin]
-    put("align.proj.mel.w", mel.permute(0, 2, 1).reshape(mel.shape[0], -1))
-    put("align.proj.mel.b", sd[p + "mel_projection.bias"], "f32")
-    for i in range(len(head_cfg.word_boundary_dilations)):
-        p = a + f"word_boundary_head.blocks.{i}."
-        o = f"align.wb.{i}."
-        put(o + "norm.w", sd[p + "norm.weight"], "f32")
-        put(o + "norm.b", sd[p + "norm.bias"], "f32")
-        conv = sd[p + "conv.weight"]  # [256, 256 in, 5 taps] -> [256, tap * 256 + in]
-        put(o + "conv.w", conv.permute(0, 2, 1).reshape(conv.shape[0], -1))
-        put(o + "conv.b", sd[p + "conv.bias"], "f32")
-        put(o + "pw.w", sd[p + "pointwise_conv.weight"][:, :, 0])
-        put(o + "pw.b", sd[p + "pointwise_conv.bias"], "f32")
-    put("align.cls.w", sd[a + "word_boundary_head.classifier.weight"][:, :, 0], "f32")  # [2, 256]
-    put("align.cls.b", sd[a + "word_boundary_head.classifier.bias"], "f32")
+    # Only Nano supports word timestamps. Omit these heads from the 2.15B text bundle
+    # so the mapped weights fit under a 4 GiB Metal buffer limit.
+    if bundle == "nano":
+        head_cfg = model.config.alignment_head_config
+        a = "alignment_head."
+        ctc = sd[a + f"word_timestamp_head.{head_cfg.word_timestamp_layer}.weight"]  # [classes, 768, 1]
+        # the word timestamp head's classes are the alignment tokenizer's ids; its word-start marker alone is the blank
+        align_tok = processor.alignment_tokenizer
+        blank_id = align_tok.convert_tokens_to_ids(processor.word_start_token)
+        if head_cfg.hidden_act != "gelu" or ctc.shape[0] != head_cfg.vocab_size or blank_id != head_cfg.vocab_size - 1:
+            raise ValueError("unexpected word timestamp head: the engine expects GELU and the blank as the last class")
+        bpe = json.loads(align_tok.backend_tokenizer.to_str())["model"]
+        if bpe["type"] != "BPE" or not bpe["byte_fallback"] or bpe.get("continuing_subword_prefix") or bpe.get("end_of_word_suffix"):
+            raise ValueError("the alignment tokenizer is not the plain byte-fallback BPE the engine implements")
+        put("align.ctc.w", ctc[:, :, 0])
+        put("align.ctc.b", sd[a + f"word_timestamp_head.{head_cfg.word_timestamp_layer}.bias"], "f32")
+        p = a + "projector."
+        put("align.proj.enc.w", sd[p + "encoder_projection.weight"])  # [256, 768]
+        put("align.proj.enc.b", sd[p + "encoder_projection.bias"], "f32")
+        put("align.proj.sub", sd[p + "subframe_embeddings"], "f32")  # [8, 256]
+        mel = sd[p + "mel_projection.weight"]  # [256, 128 mel bins, 5 taps] -> [256, tap * 128 + bin]
+        put("align.proj.mel.w", mel.permute(0, 2, 1).reshape(mel.shape[0], -1))
+        put("align.proj.mel.b", sd[p + "mel_projection.bias"], "f32")
+        for i in range(len(head_cfg.word_boundary_dilations)):
+            p = a + f"word_boundary_head.blocks.{i}."
+            o = f"align.wb.{i}."
+            put(o + "norm.w", sd[p + "norm.weight"], "f32")
+            put(o + "norm.b", sd[p + "norm.bias"], "f32")
+            conv = sd[p + "conv.weight"]  # [256, 256 in, 5 taps] -> [256, tap * 256 + in]
+            put(o + "conv.w", conv.permute(0, 2, 1).reshape(conv.shape[0], -1))
+            put(o + "conv.b", sd[p + "conv.bias"], "f32")
+            put(o + "pw.w", sd[p + "pointwise_conv.weight"][:, :, 0])
+            put(o + "pw.b", sd[p + "pointwise_conv.bias"], "f32")
+        put("align.cls.w", sd[a + "word_boundary_head.classifier.weight"][:, :, 0], "f32")  # [2, 256]
+        put("align.cls.b", sd[a + "word_boundary_head.classifier.bias"], "f32")
 
     # --- write
     args.out.mkdir(parents=True, exist_ok=True)
@@ -194,8 +206,8 @@ def main() -> None:
             )
             prompts[lang][mode] = ids["decoder_input_ids"][0].tolist()
     config = {
-        "model": MODEL_ID,
-        "revision": Path(model.config._name_or_path).name,
+        "model": model_id,
+        "revision": getattr(model.config, "_commit_hash", None) or Path(model.config._name_or_path).name,
         "mel": {"n_fft": fe.n_fft, "hop": fe.hop_length, "win": fe.win_length, "bins": fe.feature_size,
                 "preemphasis": fe.preemphasis, "log_guard": 2.0**-24, "norm_eps": 1e-5,
                 "max_clip_s": fe.max_audio_clip_s, "overlap_s": fe.overlap_chunk_second,
@@ -210,21 +222,24 @@ def main() -> None:
         "eos": model.config.eos_token_id,
         "max_length": model.generation_config.max_length,
         "prompts": prompts,
-        "align": {"ctc_layer": head_cfg.word_timestamp_layer, "boundary_layer": head_cfg.word_boundary_layer,
-                  "classes": head_cfg.vocab_size, "blank": blank_id, "hidden": head_cfg.hidden_size,
-                  "kernel": head_cfg.kernel_size, "dilations": list(head_cfg.word_boundary_dilations),
-                  "act": head_cfg.hidden_act, "norm_eps": model.alignment_head.word_boundary_head.blocks[0].norm.eps,
-                  "subsampling": processor.subsampling_factor, "window": processor.word_boundary_window_frames,
-                  "penalty": processor.word_boundary_penalty, "min_duration": processor.word_boundary_min_duration_frames},
     }
+    if bundle == "nano":
+        config["align"] = {
+            "ctc_layer": head_cfg.word_timestamp_layer, "boundary_layer": head_cfg.word_boundary_layer,
+            "classes": head_cfg.vocab_size, "blank": blank_id, "hidden": head_cfg.hidden_size,
+            "kernel": head_cfg.kernel_size, "dilations": list(head_cfg.word_boundary_dilations),
+            "act": head_cfg.hidden_act, "norm_eps": model.alignment_head.word_boundary_head.blocks[0].norm.eps,
+            "subsampling": processor.subsampling_factor, "window": processor.word_boundary_window_frames,
+            "penalty": processor.word_boundary_penalty, "min_duration": processor.word_boundary_min_duration_frames,
+        }
+        merges = [m if isinstance(m, list) else m.split(" ") for m in bpe["merges"]]
+        (args.out / "alignment.json").write_text(json.dumps({"vocab": bpe["vocab"], "merges": merges, "unk": bpe["unk_token"],
+                                                             "blank": blank_id}, ensure_ascii=False))
     (args.out / "index.json").write_text(json.dumps({"config": config, "tensors": index}, indent=1))
 
     vocab = tok.convert_ids_to_tokens(list(range(dec_cfg.vocab_size)))
     special = sorted(set(tok.all_special_ids) | {t.id for t in []} | set(tok.added_tokens_decoder.keys()))
     (args.out / "vocab.json").write_text(json.dumps({"pieces": vocab, "special": special}, ensure_ascii=False))
-    merges = [m if isinstance(m, list) else m.split(" ") for m in bpe["merges"]]
-    (args.out / "alignment.json").write_text(json.dumps({"vocab": bpe["vocab"], "merges": merges, "unk": bpe["unk_token"],
-                                                         "blank": blank_id}, ensure_ascii=False))
     print(f"wrote {len(tensors)} tensors, {offset / 2**20:.1f} MiB, to {args.out}")
 
 

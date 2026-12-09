@@ -121,8 +121,8 @@ enum HTTPServer {
 
     private static func handleTranscribe(fd: Int32, req: Request, engine: Engine, defaultLanguage: String, defaultMode: Engine.Mode) {
         do {
-            var lang = req.query["language"]?.lowercased() ?? defaultLanguage
-            var modeText = req.query["mode"]
+            var lang = nonBlank(req.query["language"])?.lowercased() ?? defaultLanguage
+            var modeText = nonBlank(req.query["mode"])
             var wantTimestamps = parseBool(req.query["timestamps"])
             let formatHint = req.query["format"]?.lowercased()
             var audioBytes = req.body
@@ -144,7 +144,7 @@ enum HTTPServer {
                 if let p = parts.first(where: { $0.name == "language" }), let v = String(data: p.data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty {
                     lang = v.lowercased()
                 }
-                if let p = parts.first(where: { $0.name == "mode" }), let v = String(data: p.data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) {
+                if let p = parts.first(where: { $0.name == "mode" }), let v = nonBlank(String(data: p.data, encoding: .utf8)) {
                     modeText = v
                 }
                 if let p = parts.first(where: { $0.name == "timestamps" }), let v = String(data: p.data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) {
@@ -192,7 +192,7 @@ enum HTTPServer {
 
     private static func handleAlign(fd: Int32, req: Request, engine: Engine, defaultLanguage: String) {
         do {
-            var lang = req.query["language"]?.lowercased() ?? defaultLanguage
+            var lang = nonBlank(req.query["language"])?.lowercased() ?? defaultLanguage
             var text = req.query["text"] ?? ""
             let formatHint = req.query["format"]?.lowercased()
             var audioBytes = req.body
@@ -458,6 +458,12 @@ enum HTTPServer {
             cursor = next.lowerBound
         }
         return parts
+    }
+
+    /// The value with surrounding whitespace removed, or nil when it is missing or blank (a blank field means "use the default").
+    private static func nonBlank(_ s: String?) -> String? {
+        guard let v = s?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty else { return nil }
+        return v
     }
 
     private static func parseBool(_ s: String?) -> Bool {

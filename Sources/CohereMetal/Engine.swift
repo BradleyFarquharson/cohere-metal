@@ -598,7 +598,10 @@ public final class Engine {
 
     /// Tile for the sequence matrix multiply (rows, columns, simdgroups), tuned on Apple M3 Pro (gemmbench).
     static func gemmTile(M: Int, N: Int, K: Int, paired: Bool) -> (Int, Int, Int) {
-        switch (N, K, paired) {
+        // Long windows (clips over ~15 s): 32x64 with 2 simdgroups is the fastest or within 3% of it for every encoder
+        // shape on an M5 Pro (gemmbench at M = 269 and 397), where the narrower tiles below were tuned on an M3 Pro.
+        if M > 190 && N >= 768 { return (32, 64, 2) }
+        return switch (N, K, paired) {
         case (256, 256, false): M <= 2000 ? (16, 32, 4) : (64, 64, 8)
         case (768, 4096, false): (16, 32, 2)
         case (2304, 768, true): M <= 110 ? (16, 64, 4) : (16, 128, 4)

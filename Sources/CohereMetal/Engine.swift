@@ -4,11 +4,25 @@ import Metal
 
 /// Cohere Transcribe 2.0 Nano on the GPU: audio in, text out. Not thread-safe; one transcription at a time.
 public final class Engine {
-    public enum Mode: String { case verbatim, clean }
+    public enum Mode: String, Sendable { case verbatim, clean }
     /// Where the encoder runs. The decoder always runs on the GPU.
-    public enum EncoderBackend: String { case gpu, neuralEngine = "ane" }
+    public enum EncoderBackend: String, Sendable { case gpu, neuralEngine = "ane" }
+    /// Convenience decoder weight precision presets for fp16 bundles (pre-quantized bundles use their stored types).
+    public enum DecoderPrecision: String, CaseIterable, Sendable {
+        case int4      // all decoder roles in 4-bit (fastest, smallest)
+        case balanced  // output head + MLP gate-up in 8-bit, rest in 4-bit
+        case int8      // all decoder roles in 8-bit
 
-    public struct Timing {
+        public var int4Roles: Set<Role> {
+            switch self {
+            case .int4: Set(Role.allCases)
+            case .balanced: [.qkv, .selfO, .crossQ, .crossO, .down]
+            case .int8: []
+            }
+        }
+    }
+
+    public struct Timing: Sendable {
         public var mel: Double = 0, encoder: Double = 0, decoder: Double = 0, cpuEncode: Double = 0, tokens = 0, steps = 0
         public var total: Double { mel + encoder + decoder }
         public init() {}
@@ -21,6 +35,7 @@ public final class Engine {
     let gpu: GPU
     public let model: Model
     public var device: MTLDevice { gpu.device }
+    public var gpuProfile: GPUProfile { gpu.profile }
     let detok: Detokenizer
     /// When set, every operation is timed on the GPU (slower; for finding where the time goes).
     public var profiler: Profiler?
@@ -47,8 +62,17 @@ public final class Engine {
     let crossKV, crossKNW, xd, dqkv, dah, dq, dh, logits, cacheK, cacheV, tokens, state, indirectArgs: MTLBuffer
     /// Decoder rows fed per step at most (Kernels.metal MAX_ROWS): the first step feeds the whole prompt.
     static let maxRows = 8
-    // The decoder's matrices re-packed at load (see quantizeDecoder), and what each step needs, resolved once.
-    var packed: MTLBuffer!
+    // The decoder's matrices re-packed at load (see quantizeDecoder), when the bundle stores fp16 decoder weights.
+    var packed: MTLBuffer?
+    /// The decoder roles that run at 4 bits; the rest run as int8. For a bundle that stores its decoder matrices already
+    /// quantized this is what the bundle holds, whatever `int4` asked for at init.
+    public private(set) var int4Roles: Set<Role> = []
+    /// How the bundle stores the encoder blocks' matrices: "fp16", "int8", or "mixed" when it holds both.
+    public var encoderWeights: String {
+        let matrices = ["ff1.gu.w", "ff1.down.w", "attn.qkv.w", "attn.o.w", "conv.pw1.w", "conv.pw2.w", "ff2.gu.w", "ff2.down.w"]
+        let types = Set((0..<cfg.encoder.layers).flatMap { layer in matrices.map { model.entries["enc.\(layer).\($0)"]!.dtype } })
+        return types == ["i8"] ? "int8" : types == ["f16"] ? "fp16" : "mixed"
+    }
     var dec: DecoderRefs!
     var encRefs: EncoderRefs!
     /// The word timestamp heads and their tokenizer, made the first time timestamps are asked for (Engine+Timestamps.swift).
@@ -61,6 +85,11 @@ public final class Engine {
     /// `rows`: rows per simdgroup in a role's matrix-vector product (tuning).
     /// `encoder`: `.neuralEngine` runs the encoder through Core ML (encoder.mlmodelc, from tools/export_coreml.py). It
     /// loads in the background, and clips run on the GPU encoder until it is ready (see waitForNeuralEngine).
+    public convenience init(folder: URL = Model.defaultFolder, decoderPrecision: DecoderPrecision,
+                            encoder: EncoderBackend = .gpu) throws {
+        try self.init(folder: folder, int4: decoderPrecision.int4Roles, encoder: encoder)
+    }
+
     public init(folder: URL = Model.defaultFolder, int4: Set<Role> = Set(Role.allCases), rows: [Role: Int] = [:],
                 encoder: EncoderBackend = .gpu) throws {
         gpu = try GPU()
@@ -179,11 +208,13 @@ public final class Engine {
 
     /// The decoder's matrices, by role. Each is stored as int8 (a scale per row) or 4-bit (a scale and offset per group
     /// of 32), chosen per role: `int4` lists the roles kept at 4 bits.
-    public enum Role: String, CaseIterable { case qkv, selfO = "self-o", crossQ = "cross-q", crossO = "cross-o", gateUp = "gate-up", down, head }
+    public enum Role: String, CaseIterable, Sendable { case qkv, selfO = "self-o", crossQ = "cross-q", crossO = "cross-o", gateUp = "gate-up", down, head }
 
-    /// One quantised matrix in `packed`, with the pipelines that multiply by it: one token, or several (the prompt).
+    /// One quantised matrix (either pre-packed in `model.buffer` or re-packed at load in `packed`), with the pipelines
+    /// that multiply by it: one token, or several (the prompt).
     struct Mat {
-        let q: Int, s: Int  // offsets of the packed weights and of the scales
+        let wBuf: MTLBuffer
+        let q: Int, s: Int  // offsets of the packed weights and of the scales inside `wBuf`
         let pipeline: MTLComputePipelineState
         let perGroup: Int
         let threads: Int
@@ -208,13 +239,14 @@ public final class Engine {
         let selfAttnThreads, crossAttnThreads, selfAttnOneThreads, selfAttnOneGroups: Int
     }
 
-    /// Makes the quantised copies of the decoder's matrices on the GPU. The tied embedding gets a copy for the output
-    /// head; the fp16 original stays for looking up token embeddings.
+    /// Prepares the decoder's matrices: pre-quantized tensors in weights.bin (`q4` or `i8`) are bound zero-copy from
+    /// `model.buffer`, while any fp16 tensors are quantized once on the GPU into a private `packed` buffer.
     private func quantizeDecoder(int4: Set<Role>, rows rowChoice: [Role: Int]) throws {
         let dc = cfg.decoder
         let names: [(Role, String)] = [(.qkv, "self.qkv.w"), (.selfO, "self.o.w"), (.crossQ, "cross.q.w"), (.crossO, "cross.o.w"),
                                        (.gateUp, "mlp.gu.w"), (.down, "mlp.down.w")]
-        var jobs: [(role: Role, name: String)] = [(.head, "dec.embed")]
+        let headName = model.entries["dec.head.w"] != nil ? "dec.head.w" : "dec.embed"
+        var jobs: [(role: Role, name: String)] = [(.head, headName)]
         for i in 0..<dc.layers { jobs += names.map { ($0.0, "dec.\(i).\($0.1)") } }
 
         func q4Choice(_ role: Role) -> (lanes: Int, r: Int, threads: Int, tgCache: Bool) {
@@ -229,39 +261,55 @@ public final class Engine {
             }
         }
 
+        var runtimeJobs: [(role: Role, name: String)] = []
+        var loc: [String: (buf: MTLBuffer, q: Int, s: Int, four: Bool)] = [:]
         var at: [String: (q: Int, s: Int)] = [:]
         var size = 0
         for job in jobs {
-            let shape = model.entries[job.name]!.shape, rows = shape[0], K = shape[1]
+            let entry = model.entries[job.name]!
+            if entry.dtype == "q4" || entry.dtype == "i8" {
+                loc[job.name] = (model.buffer, entry.offset, model.offset(job.name + ".s"), entry.dtype == "q4")
+                continue
+            }
+            runtimeJobs.append(job)
+            let shape = entry.shape, rows = shape[0], K = shape[1]
             let four = int4.contains(job.role)
             let q = size, sc = q + (four ? rows * K / 2 : rows * K)
             size = (sc + (four ? rows * K / 32 * 4 : rows * 4) + 255) / 256 * 256
             at[job.name] = (q, sc)
         }
-        let buffer = gpu.device.makeBuffer(length: size, options: .storageModePrivate)!
-        let cb = gpu.queue.makeCommandBuffer()!
-        let e = cb.makeComputeCommandEncoder(dispatchType: .concurrent)!
-        let q8Pipe = try gpu.pipeline("quantize_rows"), q4Pipe = try gpu.pipeline("quantize_rows_q4")
-        for job in jobs {
-            let shape = model.entries[job.name]!.shape, (q, sc) = at[job.name]!
-            var K = Int32(shape[1])
-            e.setBuffer(model.buffer, offset: model.offset(job.name), index: 0)
-            e.setBuffer(buffer, offset: q, index: 1)
-            e.setBuffer(buffer, offset: sc, index: 2)
-            e.setBytes(&K, length: 4, index: 3)
-            if int4.contains(job.role) {
-                e.setComputePipelineState(q4Pipe)
-                e.dispatchThreads(MTLSize(width: shape[1] / 32, height: shape[0], depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 8, depth: 1))
-            } else {
-                e.setComputePipelineState(q8Pipe)
-                e.dispatchThreadgroups(MTLSize(width: shape[0], height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        if !runtimeJobs.isEmpty {
+            let buffer = gpu.device.makeBuffer(length: size, options: .storageModePrivate)!
+            let cb = gpu.queue.makeCommandBuffer()!
+            let e = cb.makeComputeCommandEncoder(dispatchType: .concurrent)!
+            let q8Pipe = try gpu.pipeline("quantize_rows"), q4Pipe = try gpu.pipeline("quantize_rows_q4")
+            for job in runtimeJobs {
+                let shape = model.entries[job.name]!.shape, (q, sc) = at[job.name]!
+                var K = Int32(shape[1])
+                e.setBuffer(model.buffer, offset: model.offset(job.name), index: 0)
+                e.setBuffer(buffer, offset: q, index: 1)
+                e.setBuffer(buffer, offset: sc, index: 2)
+                e.setBytes(&K, length: 4, index: 3)
+                if int4.contains(job.role) {
+                    e.setComputePipelineState(q4Pipe)
+                    e.dispatchThreads(MTLSize(width: shape[1] / 32, height: shape[0], depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 8, depth: 1))
+                } else {
+                    e.setComputePipelineState(q8Pipe)
+                    e.dispatchThreadgroups(MTLSize(width: shape[0], height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                }
+                loc[job.name] = (buffer, q, sc, int4.contains(job.role))
             }
+            e.endEncoding()
+            cb.commit()
+            cb.waitUntilCompleted()
+            if let error = cb.error { throw error }
+            packed = buffer
+        } else {
+            packed = nil
         }
-        e.endEncoding()
-        cb.commit()
-        cb.waitUntilCompleted()
-        if let error = cb.error { throw error }
-        packed = buffer
+
+        // Model.check makes every layer store a role's matrix the same way, so a role is 4-bit in all layers or in none.
+        int4Roles = Set(jobs.filter { loc[$0.name]!.four }.map(\.role))
 
         func mat(_ name: String, _ role: Role) throws -> Mat {
             let (epi, norm): (Epi, Bool) = switch role {
@@ -270,7 +318,8 @@ public final class Engine {
             case .gateUp: (.swiglu, true)
             case .head: (.argmax, true)
             }
-            let four = int4.contains(role), (q, sc) = at[name]!
+            let info = loc[name]!
+            let four = info.four, q = info.q, sc = info.s
             if four {
                 let choice = q4Choice(role)
                 let r = rowChoice[role] ?? choice.r
@@ -282,13 +331,13 @@ public final class Engine {
                 let multiRow = try gpu.pipeline("gemv_q4_r1_rows", ints: [0: epi.rawValue, 7: Int32(K / 32)], bools: [2: true, 4: norm, 5: false, 6: false])
                 let tgBytes = choice.tgCache ? (16 * (K / 32 + 1) + K / 32 + 8) * 4 : 16
                 let perGroup = (threads / 32) * (32 / lanes) * r
-                return Mat(q: q, s: sc, pipeline: pipeline, perGroup: perGroup, threads: threads, tgBytes: tgBytes,
+                return Mat(wBuf: info.buf, q: q, s: sc, pipeline: pipeline, perGroup: perGroup, threads: threads, tgBytes: tgBytes,
                            multiRow: multiRow, multiPerGroup: 8, multiThreads: 256)
             } else {
                 let r = rowChoice[role] ?? (role == .gateUp ? 2 : 4)
                 let pipeline = try gpu.pipeline("gemv_q8_r\(r)", ints: [0: epi.rawValue], bools: [2: true, 4: norm, 6: role == .head])
                 let multiRow = try gpu.pipeline("gemv_q8_r1_rows", ints: [0: epi.rawValue], bools: [2: true, 4: norm, 6: false])
-                return Mat(q: q, s: sc, pipeline: pipeline, perGroup: 8 * r, threads: 256, tgBytes: 16,
+                return Mat(wBuf: info.buf, q: q, s: sc, pipeline: pipeline, perGroup: 8 * r, threads: 256, tgBytes: 16,
                            multiRow: multiRow, multiPerGroup: 8, multiThreads: 256)
             }
         }
@@ -304,7 +353,7 @@ public final class Engine {
                              qNorm: model.offset(o + "self.qn"), kNorm: model.offset(o + "self.kn"), crossQNorm: model.offset(o + "cross.qn"),
                              cache: i * cacheStride, crossKV: i * maxT3 * 2 * dc.dim * 2)
             },
-            head: try mat("dec.embed", .head), embed: model.offset("dec.embed"), finalNorm: model.offset("dec.norm"),
+            head: try mat(headName, .head), embed: model.offset("dec.embed"), finalNorm: model.offset("dec.norm"),
             prep: try gpu.pipeline("dec_prep"), selfAttn: try gpu.pipeline("dec_self_attn"),
             selfAttnOne: try gpu.pipeline("dec_self_attn_one"), crossAttn: try gpu.pipeline("dec_cross_attn"),
             next: try gpu.pipeline("dec_next"), embedRow: try gpu.pipeline("dec_embed"),
@@ -319,7 +368,7 @@ public final class Engine {
     }
 
     struct GemmMat {
-        let wBuf: MTLBuffer, w: Int, b: Int
+        let wBuf: MTLBuffer, w: Int, b: Int, s: Int  // s >= 0 when weights are int8 (per-row fp32 scales at offset s)
         let opXS, opS, opM, opML, opL, opXL: GemmOp
 
         func pick(_ M: Int) -> GemmOp {
@@ -361,22 +410,24 @@ public final class Engine {
 
     private func resolveEncoder(subConv0W: Int, subDw1W: Int, subDw2W: Int, encDwW: [Int]) throws -> EncoderRefs {
         let c = cfg.encoder, D = c.dim, F = c.ffn, dc = cfg.decoder, DD = dc.dim
-        let isM5 = gpu.device.name.contains("M5")
         func gmat(_ wt: String, copy: MTLBuffer? = nil, _ bias: String?, N: Int, K: Int, epi: Epi) throws -> GemmMat {
             let paired = epi == .swiglu || epi == .glu
             let hasBias = bias != nil
+            let isQ8 = model.entries[wt]?.dtype == "i8"
+            let scaleOff = isQ8 ? model.offset(wt + ".s") : -1
+            let prefix = isQ8 ? "gemm_q8" : "gemm"
             func makeOp(_ M: Int) throws -> GemmOp {
-                if let sk = Engine.gemmSplitK(M: M, N: N, K: K, epi: epi, isM5: isM5) {
-                    let pSplit = try gpu.pipeline("gemm_splitk\(sk.sk)_\(sk.tm)x\(sk.tn)_\(sk.sgs)", ints: [0: epi.rawValue], bools: [1: hasBias])
-                    let pRed = try gpu.pipeline("gemm_splitk\(sk.sk)_reduce", ints: [0: epi.rawValue], bools: [1: hasBias])
+                if let sk = Engine.gemmSplitK(profile: gpu.profile, isQ8: isQ8, M: M, N: N, K: K, epi: epi) {
+                    let pSplit = try gpu.pipeline("\(prefix)_splitk\(sk.sk)_\(sk.tm)x\(sk.tn)_\(sk.sgs)", ints: [0: epi.rawValue], bools: [1: hasBias])
+                    let pRed = try gpu.pipeline("gemm_splitk\(sk.sk)_reduce", ints: [0: epi.rawValue], bools: [1: hasBias, 8: isQ8])
                     return .splitK(split: pSplit, reduce: pRed, tm: sk.tm, tn: sk.tn, sgs: sk.sgs, sk: sk.sk)
                 }
-                let t = Engine.gemmTile(M: M, N: N, K: K, paired: paired, isM5: isM5)
-                let p = try gpu.pipeline("gemm_\(t.0)x\(t.1)_\(t.2)", ints: [0: epi.rawValue], bools: [1: hasBias])
+                let t = Engine.gemmTile(profile: gpu.profile, isQ8: isQ8, M: M, N: N, K: K, paired: paired)
+                let p = try gpu.pipeline("\(prefix)_\(t.0)x\(t.1)_\(t.2)", ints: [0: epi.rawValue], bools: [1: hasBias])
                 return .single(p, tm: t.0, tn: t.1, sgs: t.2)
             }
             return GemmMat(wBuf: copy ?? model.buffer, w: copy == nil ? model.offset(wt) : 0,
-                           b: bias.map { model.offset($0) } ?? 0,
+                           b: bias.map { model.offset($0) } ?? 0, s: scaleOff,
                            opXS: try makeOp(38), opS: try makeOp(75), opM: try makeOp(138), opML: try makeOp(213), opL: try makeOp(400), opXL: try makeOp(4600))
         }
         let layers = try (0..<c.layers).map { i in
@@ -639,6 +690,32 @@ public final class Engine {
         return (detok.decode(d.ids), timing, d.hitCap)
     }
 
+    /// Runs only mel + GPU encoder + word timestamp heads (skipping the decoder), for forced alignment of an existing transcript.
+    /// `timing.encoder` is the wall-clock time of that pass, from the first command encoded to the GPU finishing, so
+    /// `timing.total` is the whole call as the caller waits for it (as it is for a transcription, where the decoder's
+    /// share holds the time off the GPU). `timing.cpuEncode` is the part of it spent encoding and submitting commands.
+    func encodeForAlignment(_ audio: ArraySlice<Float>, heads: AlignmentHeads) throws -> (T: Int, T3: Int, timing: Timing) {
+        var timing = Timing()
+        let (T, T1, T2, T3) = frames(audio.count)
+        guard T >= 2 else { return (T, T3, timing) }
+        let t0 = Date()
+        audio.withUnsafeBytes { _ = memcpy(audioBuf.contents(), $0.baseAddress!, $0.count) }
+        timing.mel = Date().timeIntervalSince(t0)
+        let t1 = Date()
+        let cb = gpu.queue.makeCommandBuffer()!
+        let pass = Pass(cb, profiler: profiler)
+        encodeMel(pass, samples: audio.count, T: T, audio: audioBuf, mel: melBuf, stats: melStats)
+        encodeEncoder(pass, T: T, T1: T1, T2: T2, T3: T3, heads: heads)
+        heads.encode(pass, T: T, T3: T3, mel: melBuf, melStats: melStats)
+        pass.end()
+        cb.commit()
+        timing.cpuEncode = Date().timeIntervalSince(t1)
+        cb.waitUntilCompleted()
+        if let error = cb.error { throw error }
+        timing.encoder = Date().timeIntervalSince(t1)
+        return (T, T3, timing)
+    }
+
     /// The decoder over one chunk's encoder output in `cross` (T3 rows): `prefix` encodes anything that must run first
     /// in the same command buffer (the GPU encoder), then come the cross-attention keys and values, then the steps.
     /// Returns the token ids, the first command buffer, the steps encoded, the CPU time spent encoding the first, and
@@ -802,10 +879,51 @@ public final class Engine {
 
     private func w(_ name: String) -> (MTLBuffer, Int) { (model.buffer, model.offset(name)) }
 
-    /// Tile for the sequence matrix multiply (rows, columns, simdgroups). M5 uses tiles tuned on Apple M5 Pro
-    /// (Neural Accelerators favor 32x32/1 and 32x64/2); M1–M4 keep the Apple M3 Pro defaults.
-    static func gemmTile(M: Int, N: Int, K: Int, paired: Bool, isM5: Bool = false) -> (Int, Int, Int) {
-        if isM5 {
+    /// Tile for the sequence matrix multiply (rows, columns, simdgroups), tuned across M3 Ultra, M4 Pro, M5 Pro,
+    /// M5 Max, and M5 Ultra via `gemmbench` (fp16 and native Metal 4 int8).
+    /// (768, 2304) and (768, 768) unpaired are the residual multiplies. They must never get 16x32/4 or 32x16/4: on
+    /// some GPUs those tiles' simdgroups hold overlapping parts of the output, so the residual epilogue adds those
+    /// elements twice and the two adds race (#7). `gemmbench residual` lists the tiles that do it on a GPU, and
+    /// `gemmbench` leaves them out of a residual shape's ranking.
+    static func gemmTile(profile: GPUProfile = .apple9Compact, isQ8: Bool = false, M: Int, N: Int, K: Int, paired: Bool) -> (Int, Int, Int) {
+        switch profile {
+        case .apple10Wide:
+            if isQ8 {
+                switch (N, K, paired) {
+                case (2304, 768, true):  return M <= 50 ? (32, 16, 4) : M <= 110 ? (32, 16, 4) : (64, 32, 4)
+                case (768, 2304, false): return (32, 32, 4)
+                case (2304, 768, false): return M <= 110 ? (16, 32, 4) : (64, 32, 4)
+                case (768, 768, true):   return M <= 110 ? (32, 16, 4) : (32, 16, 4)
+                case (768, 768, false):  return M <= 110 ? (16, 32, 2) : (16, 64, 4)
+                default: break
+                }
+            }
+            switch (N, K, paired) {
+            case (256, 256, false):  return M <= 2000 ? (16, 32, 4) : (32, 64, 4)
+            case (768, 4096, false): return M <= 110 ? (16, 64, 4) : (32, 32, 4)
+            case (2304, 768, true):  return M <= 50 ? (16, 32, 2) : M <= 110 ? (32, 32, 4) : (64, 64, 8)
+            case (768, 2304, false): return M <= 110 ? (16, 64, 4) : (32, 32, 4)
+            case (2304, 768, false): return M <= 50 ? (16, 32, 2) : M <= 110 ? (32, 32, 4) : (64, 64, 8)
+            case (768, 768, true):   return M <= 110 ? (16, 32, 2) : (32, 32, 4)
+            case (768, 768, false):  return M <= 110 ? (16, 32, 2) : (32, 32, 4)
+            case (2048, 768, false): return M <= 110 ? (32, 32, 4) : (64, 64, 8)
+            case (8192, 768, false): return M <= 50 ? (32, 16, 4) : M <= 110 ? (32, 32, 4) : (64, 128, 4)
+            default: return (16, 32, 2)
+            }
+
+        case .apple10Compact:
+            if isQ8 {
+                switch (N, K, paired) {
+                case (2304, 768, true):  return M <= 50 ? (16, 32, 2) : M <= 110 ? (32, 32, 2) : (16, 128, 4)
+                case (768, 2304, false): return M <= 110 ? (16, 32, 2) : (32, 64, 2)
+                case (2304, 768, false): return M <= 50 ? (16, 32, 4) : (16, 128, 4)
+                case (768, 768, true):   return M <= 50 ? (16, 32, 4) : M <= 110 ? (16, 32, 2) : (32, 64, 2)
+                case (768, 768, false):  return M <= 110 ? (32, 32, 4) : (16, 64, 2)
+                default: break
+                }
+            }
+            // fp16: the tiles tuned on an M5 Pro before #11. Same speed as #11's table there, and they keep the
+            // transcripts unchanged. Every tile here has a gemm_q8 instantiation, for the int8 shapes not listed above.
             switch (N, K, paired) {
             case (256, 256, false): return (32, 32, 2)
             case (768, 4096, false): return M <= 250 ? (64, 64, 8) : (32, 64, 2)
@@ -821,25 +939,89 @@ public final class Engine {
                 return M <= 50 ? (64, 64, 8) : M <= 110 ? (16, 32, 1) : M <= 190 ? (32, 64, 2) : M <= 250 ? (32, 32, 1) : (32, 64, 2)
             default: return (32, 64, 2)
             }
-        }
-        switch (N, K, paired) {
-        case (256, 256, false): return M <= 2000 ? (16, 32, 4) : (64, 64, 8)
-        case (768, 4096, false): return (16, 32, 2)
-        case (2304, 768, true): return M <= 110 ? (16, 64, 4) : (16, 128, 4)
-        case (768, 2304, false): return (16, 32, 2)
-        case (2304, 768, false): return M <= 50 ? (8, 128, 4) : M <= 110 ? (16, 64, 4) : M <= 190 ? (16, 32, 2) : (16, 128, 4)
-        case (768, 768, true): return M <= 110 ? (16, 32, 2) : (16, 64, 4)
-        case (768, 768, false): return M <= 50 ? (8, 32, 2) : M <= 110 ? (16, 32, 2) : M <= 190 ? (16, 64, 4) : (32, 32, 4)
-        case (2048, 768, false): return M <= 80 ? (16, 32, 2) : M <= 160 ? (16, 64, 4) : (32, 32, 4)
-        case (8192, 768, false): return M <= 50 ? (8, 64, 2) : M <= 110 ? (16, 32, 1) : (16, 128, 4)
-        default: return (16, 32, 2)
+
+        case .apple9Wide:
+            if isQ8 {
+                switch (N, K, paired) {
+                case (2304, 768, true):  return M <= 50 ? (16, 32, 4) : M <= 110 ? (8, 64, 4) : (8, 32, 2)
+                case (768, 2304, false): return (8, 32, 2)
+                case (2304, 768, false): return M <= 110 ? (16, 32, 4) : (16, 64, 4)
+                case (768, 768, true):   return M <= 110 ? (8, 32, 2) : (16, 32, 4)
+                case (768, 768, false):  return (8, 32, 2)
+                default: break
+                }
+            }
+            switch (N, K, paired) {
+            case (256, 256, false):  return M <= 2000 ? (16, 32, 4) : (16, 64, 4)
+            case (768, 4096, false): return M <= 50 ? (16, 32, 4) : M <= 110 ? (8, 32, 2) : (16, 32, 4)
+            case (2304, 768, true):  return M <= 50 ? (16, 32, 4) : M <= 110 ? (8, 32, 2) : (8, 32, 2)
+            case (768, 2304, false): return (8, 32, 2)
+            case (2304, 768, false): return M <= 50 ? (16, 32, 4) : M <= 110 ? (8, 64, 4) : (16, 64, 2)
+            case (768, 768, true):   return M <= 50 ? (16, 32, 4) : M <= 110 ? (8, 32, 2) : (16, 32, 4)
+            case (768, 768, false):  return M <= 110 ? (8, 32, 2) : M <= 190 ? (8, 64, 4) : (32, 32, 4)
+            case (2048, 768, false): return M <= 110 ? (8, 64, 4) : (16, 64, 4)
+            case (8192, 768, false): return M <= 50 ? (16, 32, 2) : (16, 32, 2)
+            default: return (16, 32, 2)
+            }
+
+        case .apple9Compact:
+            switch (N, K, paired) {
+            case (256, 256, false):  return M <= 2000 ? (32, 64, 2) : (64, 64, 8)
+            case (768, 4096, false): return (16, 64, 4)
+            case (2304, 768, true):  return (16, 32, 2)
+            case (768, 2304, false): return M <= 50 ? (8, 64, 4) : (16, 32, 2)
+            case (2304, 768, false): return (16, 32, 2)
+            case (768, 768, true):   return M <= 50 ? (8, 64, 4) : M <= 110 ? (16, 32, 2) : (16, 64, 4)
+            case (768, 768, false):  return M <= 50 ? (8, 32, 2) : M <= 110 ? (16, 32, 2) : (16, 64, 4)
+            case (2048, 768, false): return M <= 80 ? (16, 32, 2) : M <= 160 ? (16, 64, 4) : (32, 32, 4)
+            case (8192, 768, false): return M <= 50 ? (8, 64, 2) : (16, 32, 1)
+            default: return (16, 32, 2)
+            }
         }
     }
 
     /// Split-K configuration when splitting K beats single-pass GEMM (uses dead `sub0` scratch; never for crossKV).
-    private static func gemmSplitK(M: Int, N: Int, K: Int, epi: Epi, isM5: Bool) -> (tm: Int, tn: Int, sgs: Int, sk: Int)? {
-        if isM5 {
-            // Preserve baseline SK counts per bucket so K-reduction rounding matches main on transcripts and word timestamps.
+    private static func gemmSplitK(profile: GPUProfile, isQ8: Bool, M: Int, N: Int, K: Int, epi: Epi) -> (tm: Int, tn: Int, sgs: Int, sk: Int)? {
+        switch profile {
+        case .apple10Wide:
+            switch (N, K, epi) {
+            case (768, 4096, .float):
+                if M <= 110 { return (16, 32, 2, 4) }
+                if M <= 450 { return (16, 64, 2, 4) }
+                return nil
+            case (2304, 768, .swiglu):
+                if isQ8 {
+                    if M <= 50 { return (8, 32, 2, 2) }
+                    return nil
+                } else {
+                    if M <= 50 { return (16, 64, 4, 4) }
+                    if M <= 110 { return (32, 32, 2, 2) }
+                    return nil
+                }
+            case (768, 2304, .residual):
+                if M <= 50 { return (8, 32, 2, 2) }
+                if M <= 110 { return (16, 32, 2, 4) }
+                if M <= 450 { return isQ8 ? (16, 64, 4, 2) : (16, 64, 2, 4) }
+                return nil
+            case (2304, 768, .store):
+                if isQ8 && M <= 50 { return (8, 32, 2, 2) }
+                return nil
+            case (768, 768, .glu):
+                if M <= 50 { return (8, 32, 2, 2) }
+                if M <= 110 { return (16, 32, 2, 4) }
+                if !isQ8 && M <= 450 { return (16, 64, 4, 2) }
+                return nil
+            case (768, 768, .residual):
+                if M <= 50 { return (16, 64, 4, 4) }
+                if M <= 110 { return (16, 32, 2, 4) }
+                return nil
+            default:
+                return nil
+            }
+
+        case .apple10Compact:
+            if !isQ8 {
+            // fp16: main's M5 Pro split-K. Preserve baseline SK counts per bucket so K-reduction rounding matches main on transcripts and word timestamps.
             switch (N, K, epi) {
             case (768, 4096, .float):
                 if M <= 50 { return (16, 32, 1, 4) }
@@ -856,31 +1038,79 @@ public final class Engine {
             default:
                 return nil
             }
-        }
-        switch (N, K, epi) {
-        case (768, 4096, .float):
-            if M <= 50 { return (16, 32, 2, 4) }
-            if M <= 110 { return (16, 64, 4, 2) }
-            if M <= 190 { return (16, 32, 1, 4) }
-            return nil
-        case (768, 2304, .residual):
-            if M <= 160 { return (16, 32, 2, 4) }
-            return nil
-        case (768, 768, .glu):
-            if M <= 50 { return (8, 64, 2, 4) }
-            if M <= 110 { return (16, 64, 4, 2) }
-            return nil
-        default:
-            return nil
+            }
+            // int8 encoder, from #11's M5 Pro measurements.
+            switch (N, K, epi) {
+            case (768, 2304, .residual):
+                if M <= 50 { return (8, 32, 2, 2) }
+                if M <= 110 { return (16, 64, 2, 4) }
+                return nil
+            case (768, 768, .glu):
+                if M <= 110 { return (16, 64, 4, 2) }
+                return nil
+            case (768, 768, .residual):
+                if M <= 50 { return (16, 32, 2, 4) }
+                if M <= 110 { return (16, 64, 4, 2) }
+                return nil
+            default:
+                return nil
+            }
+
+        case .apple9Wide:
+            switch (N, K, epi) {
+            case (768, 4096, .float):
+                if M <= 50 { return (16, 32, 2, 4) }
+                if M <= 110 { return (8, 32, 2, 4) }
+                if M <= 450 { return (16, 32, 2, 2) }
+                return nil
+            case (2304, 768, .swiglu):
+                if M <= 50 { return isQ8 ? (8, 32, 2, 2) : (16, 64, 4, 4) }
+                return nil
+            case (768, 2304, .residual):
+                if M <= 110 { return (8, 32, 2, 4) }
+                if M <= 450 { return (16, 32, 2, 2) }
+                return nil
+            case (2304, 768, .store):
+                if M <= 50 { return (16, 32, 2, 4) }
+                return nil
+            case (768, 768, .glu):
+                if M <= 50 { return isQ8 ? (16, 64, 4, 4) : (16, 32, 1, 4) }
+                if M <= 110 { return (8, 32, 2, 4) }
+                return nil
+            case (768, 768, .residual):
+                if M <= 110 { return (8, 32, 2, 4) }
+                return nil
+            default:
+                return nil
+            }
+
+        case .apple9Compact:
+            switch (N, K, epi) {
+            case (768, 4096, .float):
+                if M <= 50 { return (16, 64, 4, 4) }
+                if M <= 450 { return (16, 32, 2, 4) }
+                return nil
+            case (2304, 768, .swiglu):
+                if M <= 50 { return isQ8 ? (8, 32, 2, 2) : (8, 64, 2, 4) }
+                return nil
+            case (768, 2304, .residual):
+                if M <= 50 { return (8, 32, 2, 4) }
+                if M <= 110 { return (16, 32, 2, 4) }
+                if M <= 450 { return (16, 32, 2, 2) }
+                return nil
+            case (768, 768, .glu):
+                if M <= 50 { return (8, 32, 2, 4) }
+                if M <= 110 { return isQ8 ? (16, 32, 2, 4) : (16, 32, 2, 2) }
+                return nil
+            case (768, 768, .residual):
+                if M <= 50 { return (8, 32, 2, 4) }
+                return nil
+            default:
+                return nil
+            }
         }
     }
 
-    /// Every (shape, epilogue, bias) the encoder multiplies with, for compiling pipelines up front.
-    private var gemmShapes: [(N: Int, K: Int, epi: Epi, bias: Bool)] {
-        let D = cfg.encoder.dim, F = cfg.encoder.ffn
-        return [(256, 256, .silu, true), (D, 4096, .float, true), (F, D, .swiglu, true), (D, F, .residual, true), (3 * D, D, .store, false),
-                (D, D, .residual, true), (D, D, .glu, true), (cfg.decoder.layers * 2 * cfg.decoder.dim, D, .store, false)]
-    }
 
     func gemm(_ pass: Pass, _ label: String, x: (MTLBuffer, Int), mat: GemmMat, out: (MTLBuffer, Int),
                       M: Int, N: Int, K: Int, scale: Float = 1) {
@@ -901,6 +1131,7 @@ public final class Engine {
             e.setBuffer(model.buffer, offset: mat.b, index: 1)
             e.setBuffer(out.0, offset: out.1, index: 2)
             e.setBytes(&params, length: 16, index: 3)
+            e.setBuffer(model.buffer, offset: mat.s >= 0 ? mat.s : 0, index: 4)
             e.dispatchThreads(MTLSize(width: N / 4, height: M, depth: 1),
                               threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
         case let .single(p, tm, tn, sgs):
@@ -911,6 +1142,7 @@ public final class Engine {
             e.setBuffer(model.buffer, offset: mat.b, index: 2)
             e.setBuffer(out.0, offset: out.1, index: 3)
             e.setBytes(&params, length: 16, index: 4)
+            if mat.s >= 0 { e.setBuffer(model.buffer, offset: mat.s, index: 5) }
             e.dispatchThreadgroups(MTLSize(width: (N + tn - 1) / tn, height: (M + tm - 1) / tm, depth: 1),
                                    threadsPerThreadgroup: MTLSize(width: 32 * sgs, height: 1, depth: 1))
         }
@@ -950,9 +1182,9 @@ public final class Engine {
         if profiler != nil { bound.reset() }
         let multi = rows > 1
         e.setComputePipelineState(multi ? w.multiRow : w.pipeline)
-        bound.bind(e, packed, offset: w.q, index: 0)
+        bound.bind(e, w.wBuf, offset: w.q, index: 0)
         bound.bind(e, x, offset: xOffset, index: 1)
-        bound.bind(e, packed, offset: w.s, index: 2)
+        bound.bind(e, w.wBuf, offset: w.s, index: 2)
         bound.bind(e, out, offset: 0, index: 3)
         var params = (Int32(N), Int32(K), Int32(rows), Float(1), Float(cfg.decoder.eps))
         bound.bytes(e, &params, length: 20, index: 4)
@@ -1271,21 +1503,30 @@ public final class Engine {
 
     /// Compiles every pipeline up front so the first transcription doesn't pay for it.
     private func warmPipelines() throws {
-        let isM5 = gpu.device.name.contains("M5")
-        for shape in gemmShapes {
+        let encQ8 = model.entries["enc.0.ff1.gu.w"]?.dtype == "i8"
+        let D = cfg.encoder.dim, F = cfg.encoder.ffn
+        let shapes: [(N: Int, K: Int, epi: Epi, bias: Bool, q8: Bool)] = [
+            (256, 256, .silu, true, false), (D, 4096, .float, true, false),
+            (F, D, .swiglu, true, encQ8), (D, F, .residual, true, encQ8), (3 * D, D, .store, false, encQ8),
+            (D, D, .residual, true, encQ8), (D, D, .glu, true, encQ8),
+            (cfg.decoder.layers * 2 * cfg.decoder.dim, D, .store, false, false),
+        ]
+        for shape in shapes {
+            let prefix = shape.q8 ? "gemm_q8" : "gemm"
             for M in [38, 75, 138, 213, 400, 4600] {
-                if let sk = Engine.gemmSplitK(M: M, N: shape.N, K: shape.K, epi: shape.epi, isM5: isM5) {
-                    _ = try gpu.pipeline("gemm_splitk\(sk.sk)_\(sk.tm)x\(sk.tn)_\(sk.sgs)", ints: [0: shape.epi.rawValue], bools: [1: shape.bias])
-                    _ = try gpu.pipeline("gemm_splitk\(sk.sk)_reduce", ints: [0: shape.epi.rawValue], bools: [1: shape.bias])
+                if let sk = Engine.gemmSplitK(profile: gpu.profile, isQ8: shape.q8, M: M, N: shape.N, K: shape.K, epi: shape.epi) {
+                    _ = try gpu.pipeline("\(prefix)_splitk\(sk.sk)_\(sk.tm)x\(sk.tn)_\(sk.sgs)", ints: [0: shape.epi.rawValue], bools: [1: shape.bias])
+                    _ = try gpu.pipeline("gemm_splitk\(sk.sk)_reduce", ints: [0: shape.epi.rawValue], bools: [1: shape.bias, 8: shape.q8])
                 } else {
-                    let (tm, tn, sgs) = Engine.gemmTile(M: M, N: shape.N, K: shape.K, paired: shape.epi == .swiglu || shape.epi == .glu, isM5: isM5)
-                    _ = try gpu.pipeline("gemm_\(tm)x\(tn)_\(sgs)", ints: [0: shape.epi.rawValue], bools: [1: shape.bias])
+                    let (tm, tn, sgs) = Engine.gemmTile(profile: gpu.profile, isQ8: shape.q8, M: M, N: shape.N, K: shape.K, paired: shape.epi == .swiglu || shape.epi == .glu)
+                    _ = try gpu.pipeline("\(prefix)_\(tm)x\(tn)_\(sgs)", ints: [0: shape.epi.rawValue], bools: [1: shape.bias])
                 }
             }
         }
         for name in ["rmsnorm_rows", "qk_norm_rope96", "attn_enc", "dwconv_silu", "sub_conv0", "sub_dw",
                      "mel_frames", "mel_stats", "cross_kv_norm_transpose", "quantize_rows", "quantize_rows_q4",
-                     "dec_prep", "dec_self_attn", "dec_self_attn_one", "dec_cross_attn", "dec_next", "dec_embed"] {
+                     "dec_prep", "dec_self_attn", "dec_self_attn_one",
+                     "dec_cross_attn", "dec_next", "dec_embed"] {
             _ = try gpu.pipeline(name)
         }
     }

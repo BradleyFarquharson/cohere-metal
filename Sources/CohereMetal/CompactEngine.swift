@@ -151,7 +151,7 @@ public final class CompactEngine {
         let deqNF4 = try dev.makeComputePipelineState(function: lib.makeFunction(name: "dequant_nf4_to_f16")!)
         let deqQ3BP = try dev.makeComputePipelineState(function: lib.makeFunction(name: "dequant_q3bp_to_f16")!)
         let deqT158 = try dev.makeComputePipelineState(function: lib.makeFunction(name: "dequant_t158_to_f16")!)
-        let isM5 = dev.name.contains("M5")
+        let profile = GPUProfile.detect(device: dev).profile
         let gpuRef = gpu
 
         func bitsOf(_ dtype: String) -> Int {
@@ -171,7 +171,7 @@ public final class CompactEngine {
             let paired = (epi == 1 || epi == 2)
             let hasBias = bName != nil
             func makeBucket(_ M: Int) throws -> GemmBucket {
-                let (tm, tn, sgs) = Engine.gemmTile(M: M, N: N, K: K, paired: paired, isM5: isM5)
+                let (tm, tn, sgs) = Engine.gemmTile(profile: profile, M: M, N: N, K: K, paired: paired)
                 let p = try gpuRef.pipeline("gemm_\(tm)x\(tn)_\(sgs)", ints: [0: epi], bools: [1: hasBias])
                 return GemmBucket(pipe: p, tm: tm, tn: tn, sgs: sgs)
             }

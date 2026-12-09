@@ -52,11 +52,29 @@ The CLI reads anything macOS can decode, including wav, m4a, mp3, flac and aiff.
 
 The first run after a build takes a few seconds longer while macOS compiles the kernels for your GPU. After that, loading takes well under a second.
 
+### Use the 2.15B model instead of Nano
+
+The same GPU engine also runs [Cohere Transcribe 2.0 (2.15B)](https://huggingface.co/CohereLabs/cohere-transcribe-2.0). Nano remains the default. To export the larger checkpoint and select it for one run:
+
+```bash
+.venv/bin/python tools/export.py --model-dir CohereLabs/cohere-transcribe-2.0
+COHERE_METAL_DIR="$HOME/.cache/cohere-metal/full" .build/release/cohere-metal transcribe recording.m4a
+```
+
+In Swift, pass the exported directory to `Engine(folder:)`. The default fp16 text weights occupy one 4.27 GB Metal buffer (just under 4 GiB). Word timestamps, forced alignment, the Neural Engine encoder and the separate 200 MB compact model are Nano-only. The other tables on this page describe Nano.
+
+On the same M5 Pro, scored the same way, the 2.15B model makes fewer errors and runs about 3x slower than Nano:
+
+| | Model file | GPU memory | test-clean WER | test-other WER | test-clean speed | 87 s recording |
+|---|---|---|---|---|---|---|
+| Nano | 913 MB | 1,042 MB | 1.82% | 3.45% | 397x | about 165 ms |
+| 2.15B | 4.27 GB | 4,284 MB | 1.55% | 2.73% | 120x | 489 ms |
+
 ## Smaller models
 
-Two smaller versions of the model are opt-in; the full model stays the default.
+Two smaller versions of Nano are opt-in; standard Nano stays the default.
 
-- **The 8-bit model** (485 MB) stores the encoder at 8 bits and the decoder at 4. It's as accurate as the full model, uses about half the GPU memory, and keeps word timestamps.
+- **The 8-bit model** (485 MB) stores the encoder at 8 bits and the decoder at 4. It's as accurate as standard Nano, uses about half the GPU memory, and keeps word timestamps.
 - **The 200 MB model** (210 MB) stores the encoder at 3 bits. It uses a quarter of the GPU memory. On clean speech it's as accurate as Cohere's own code; on noisy speech it makes about 1 more error in 1,000 words.
 
 LibriSpeech, clean mode, scored the same way as the table above:
@@ -64,21 +82,21 @@ LibriSpeech, clean mode, scored the same way as the table above:
 | | Model file | GPU memory | test-clean WER | test-other WER |
 |---|---|---|---|---|
 | Cohere's PyTorch code (bf16) | 912 MB | | 1.83% | 3.46% |
-| cohere-metal, full model | 913 MB | 1,042 MB | 1.82% | 3.45% |
+| cohere-metal, standard Nano | 913 MB | 1,042 MB | 1.82% | 3.45% |
 | **cohere-metal, 8-bit model** | **485 MB** | **589 MB** | **1.82%** | **3.47%** |
 | **cohere-metal, 200 MB model** | **210 MB** | **254 MB** | **1.84%** | 3.56% |
 | **200 MB model with `--beam`** | **210 MB** | **286 MB** | **1.83%** | 3.52% |
 
 - test-other is LibriSpeech's harder set: 2,939 clips, 5.3 hours of noisier, less clear speech.
-- **Speed.** On test-clean the 8-bit model ran at 431x real time, the full model at 397x, the 200 MB model at 377x and Cohere's PyTorch code at 62x. On an 87-second recording the 8-bit model is about as fast as the full model, and the 200 MB model about 5% slower. These were measured with other apps running, so treat them as rough.
+- **Speed.** On test-clean the 8-bit model ran at 431x real time, standard Nano at 397x, the 200 MB model at 377x and Cohere's PyTorch code at 62x. On an 87-second recording the 8-bit model is about as fast as standard Nano, and the 200 MB model about 5% slower. These were measured with other apps running, so treat them as rough.
 - **Load time.** 0.07 s for the 8-bit model and 0.06 s for the 200 MB one.
 - `--beam` takes a second look at words the model is unsure of, on about a quarter of clips. It gains a little accuracy and halves the speed (206x on test-clean).
-- Word timestamps work with the 8-bit model, within 10 ms of the full model's on 2,197 of 2,199 words. The 200 MB model doesn't have them yet.
-- `--beam` works with the full model too: 1.79% on test-clean and 3.42% on test-other, a little better than Cohere's code.
+- Word timestamps work with the 8-bit model, within 10 ms of standard Nano's on 2,197 of 2,199 words. The 200 MB model doesn't have them yet.
+- `--beam` works with standard Nano too: 1.79% on test-clean and 3.42% on test-other, a little better than Cohere's code.
 
 ### Build them
 
-The 8-bit model comes from the same export as the full one, with two options:
+The 8-bit model comes from the same export as standard Nano, with two options:
 
 ```bash
 .venv/bin/python tools/export.py --encoder-quant q8 --decoder-quant q4 --out ~/.cache/cohere-metal/nano-q8q4
@@ -87,7 +105,7 @@ COHERE_METAL_DIR=~/.cache/cohere-metal/nano-q8q4 .build/release/cohere-metal tra
 
 From Swift, pass its folder: `Engine(folder: URL(fileURLWithPath: path))`. The Neural Engine export works from it too.
 
-For the 200 MB model you need the full model first (see Quick start). Then:
+For the 200 MB model you need standard Nano first (see Quick start). Then:
 
 ```bash
 .venv/bin/pip install -r tools/requirements.txt   # adds scipy, if your .venv is older
@@ -102,8 +120,8 @@ From Swift, use `CompactEngine(folder:)` in place of `Engine()`. It has the same
 ### How the 200 MB model is made smaller
 
 - **Encoder at 3 bits.** Each encoder weight matrix is rotated with a Walsh-Hadamard transform, which spreads out the few unusually large weights, then rounded to 3 bits in groups of 64. The rounding uses GPTQ, which makes up for each column's error in the columns still to come, guided by how the encoder's inputs look on real speech.
-- **Unpacked on the fly.** Just before each matrix multiply, a kernel unpacks that matrix into a 12 MB scratch buffer small enough to stay in the chip's cache. The multiply then runs on the same fp16 tensor-op kernels as the full model.
-- **Decoder at 4 bits.** The full model already runs its decoder at 4 bits; here the 4-bit copy is the only one stored, and the output layer shares the token embedding's copy.
+- **Unpacked on the fly.** Just before each matrix multiply, a kernel unpacks that matrix into a 12 MB scratch buffer small enough to stay in the chip's cache. The multiply then runs on the same fp16 tensor-op kernels as standard Nano.
+- **Decoder at 4 bits.** Standard Nano already runs its decoder at 4 bits; here the 4-bit copy is the only one stored, and the output layer shares the token embedding's copy.
 
 `tools/export_compact.py` can also write 2-bit and ternary (-1, 0, +1) encoders. They're smaller but noticeably less accurate: in our tests a ternary model was 121 MB and scored 2.6% on test-clean.
 
@@ -204,6 +222,8 @@ try engine.waitForNeuralEngine()                  // optional: block until it's 
 ## Checking it's the same model
 
 `tools/reference.py check <wav>` runs a plain fp32 PyTorch forward pass over the exported weights and compares its tokens with Cohere's own implementation. The LibriSpeech table above compares the finished engine with Cohere's code on 2,620 clips.
+
+Hub exports record the source repository and commit, independently of `--model-name`. For a loose local checkpoint or an older bundle without a recorded Hub commit, use `tools/reference.py check --model-dir /path/to/original/checkpoint clip.wav`; the checker won't substitute the latest Hub weights.
 
 ## A quirk in the released weights
 

@@ -1,13 +1,13 @@
-"""Exports Cohere Transcribe 2.0 Nano for the Metal engine: one weights file, one index, one vocabulary.
+"""Exports Cohere Transcribe 2.0 and Nano for the Metal engine: one weights file, one index, one vocabulary.
 
-    export.py [--out DIR]        (default ~/.cache/cohere-metal/nano)
+    export.py [--model-dir HF_ID_OR_SNAPSHOT] [--out DIR]   (defaults to Nano)
 
-Downloads the model from Hugging Face on first use (about 0.9 GB, cached in ~/.cache/huggingface) and writes:
+Downloads the model from Hugging Face on first use (cached in ~/.cache/huggingface) and writes:
   weights.bin   every tensor the engine reads, fp16 (norm weights and the mel tables fp32), each at a 16 KiB boundary
                 so the engine can map the file straight into GPU buffers
   index.json    name -> {offset, shape, dtype}, plus the config values the engine needs
   vocab.json    id -> piece, and the ids of special tokens, for the detokenizer
-  alignment.json  the word timestamp head's vocabulary (its own BPE tokenizer, alignment_tokenizer/ on the Hub)
+  alignment.json  (Nano only) the word timestamp head's vocabulary (its own BPE tokenizer, alignment_tokenizer/ on the Hub)
 
 What changes on the way (all exact up to rounding, checked by reference.py):
   - the conv module's BatchNorm folds into the depthwise convolution before it;
@@ -25,13 +25,29 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 
 import numpy as np
 import torch
+from huggingface_hub import snapshot_download
 
 MODEL_ID = "CohereLabs/cohere-transcribe-2.0-nano"
 ALIGN = 16384
+
+
+def checkpoint_snapshot(source: str) -> tuple[Path, str | None, str | None]:
+    """Return the directory both loaders should use, and its Hub repo and commit if known."""
+    folder = Path(source).expanduser()
+    if not folder.is_dir():
+        snapshot = Path(snapshot_download(source, ignore_patterns=["tests/*"]))
+        return snapshot, source, snapshot.name
+
+    snapshot = folder.resolve()
+    cache_repo = snapshot.parent.parent.name
+    if snapshot.parent.name == "snapshots" and cache_repo.startswith("models--") and re.fullmatch(r"[0-9a-f]{40}", snapshot.name):
+        return snapshot, cache_repo.removeprefix("models--").replace("--", "/"), snapshot.name
+    return snapshot, None, None
 
 
 def quantize_i8(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -68,7 +84,7 @@ def quantize_q4(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model-dir", default=MODEL_ID, help="HF repo id or local snapshot directory")
-    parser.add_argument("--out", type=Path, default=Path.home() / ".cache/cohere-metal/nano")
+    parser.add_argument("--out", type=Path, help="output directory (default: ~/.cache/cohere-metal/nano or full)")
     parser.add_argument("--model-name", default=None, help="Override model identifier written to index.json")
     parser.add_argument("--encoder-quant", choices=("fp16", "q8"), default="fp16",
                         help="Encoder Conformer linear weight format (fp16 default, q8 uses native Metal 4 int8 matmul2d)")
@@ -80,10 +96,21 @@ def main() -> None:
 
     from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
 
-    model = AutoModelForSpeechSeq2Seq.from_pretrained(args.model_dir, dtype=torch.float32).eval()
-    processor = AutoProcessor.from_pretrained(args.model_dir)
+    snapshot, source_repo, revision = checkpoint_snapshot(args.model_dir)
+    model = AutoModelForSpeechSeq2Seq.from_pretrained(snapshot, dtype=torch.float32).eval()
+    processor = AutoProcessor.from_pretrained(snapshot)
     sd = {k: v.detach().float() for k, v in model.state_dict().items()}
     enc_cfg, dec_cfg = model.config.encoder_config, model.config.decoder_config
+
+    architecture = (enc_cfg.num_hidden_layers, enc_cfg.hidden_size, enc_cfg.intermediate_size, dec_cfg.num_hidden_layers)
+    if architecture == (24, 768, 2304, 4):
+        model_id, bundle = MODEL_ID, "nano"
+    elif architecture == (48, 1280, 3840, 8):
+        model_id, bundle = "CohereLabs/cohere-transcribe-2.0", "full"
+    else:
+        raise ValueError(f"unsupported Cohere encoder/decoder dimensions: {architecture}")
+    if args.out is None:
+        args.out = Path.home() / ".cache/cohere-metal" / bundle
 
     tensors: dict[str, tuple[np.ndarray, str, list[int]]] = {}
 
@@ -138,9 +165,9 @@ def main() -> None:
     put("sub.dw2.b", sd[p + "layers.5.bias"], "f32")
     put("sub.pw2.w", sd[p + "layers.6.weight"].reshape(256, 256))
     put("sub.pw2.b", sd[p + "layers.6.bias"], "f32")
-    # [768, 4096]. PyTorch flattens (channel, mel_bin) as channel * 16 + bin; the engine keeps activations channel-last,
+    # [encoder width, 4096]. PyTorch flattens (channel, mel_bin) as channel * 16 + bin; the engine keeps activations channel-last,
     # so the columns are reordered to bin * 256 + channel.
-    put("sub.out.w", sd[p + "linear.weight"].reshape(768, 256, 16).permute(0, 2, 1).reshape(768, 4096))
+    put("sub.out.w", sd[p + "linear.weight"].reshape(enc_cfg.hidden_size, 256, 16).permute(0, 2, 1).reshape(enc_cfg.hidden_size, 4096))
     put("sub.out.b", sd[p + "linear.bias"], "f32")
 
     # --- encoder blocks
@@ -209,7 +236,9 @@ def main() -> None:
     align_cfg = None
     align_bpe = None
     blank_id = None
-    has_align = (not args.skip_alignment) and getattr(model.config, "alignment_head_config", None) is not None and hasattr(model, "alignment_head")
+    # The 2.15B text bundle omits the Nano-only timestamp heads and fits in a 4 GiB Metal buffer.
+    has_align = (bundle == "nano" and not args.skip_alignment
+                 and getattr(model.config, "alignment_head_config", None) is not None and hasattr(model, "alignment_head"))
     if has_align:
         head_cfg = model.config.alignment_head_config
         a = "alignment_head."
@@ -281,10 +310,10 @@ def main() -> None:
                 np.zeros(16000, np.float32), language=req_lang, transcript_mode=mode
             )
             prompts[lang][mode] = ids["decoder_input_ids"][0].tolist()
-    model_name = args.model_name or (MODEL_ID if args.model_dir == MODEL_ID else Path(args.model_dir).name)
     config = {
-        "model": model_name,
-        "revision": Path(model.config._name_or_path).name,
+        "model": args.model_name or source_repo or model_id,
+        "source_repo": source_repo,
+        "revision": revision,
         "encoder_quant": args.encoder_quant,
         "decoder_quant": args.decoder_quant,
         "mel": {"n_fft": fe.n_fft, "hop": fe.hop_length, "win": fe.win_length, "bins": fe.feature_size,

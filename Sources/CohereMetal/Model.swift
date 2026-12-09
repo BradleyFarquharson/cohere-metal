@@ -91,7 +91,9 @@ public final class Model {
         defer { close(fd) }
         var info = stat()
         guard fstat(fd, &info) == 0 else { throw EngineError.badModel("cannot stat weights.bin") }
-        let length = Int(info.st_size)
+        guard let length = Int(exactly: info.st_size), length > 0, length <= device.maxBufferLength else {
+            throw EngineError.badModel("weights.bin is \(info.st_size) bytes; this device supports Metal buffers up to \(device.maxBufferLength) bytes")
+        }
         guard length % Int(getpagesize()) == 0 else { throw EngineError.badModel("weights.bin is not page-aligned in size") }
         try Model.check(config: config, entries: entries, fileLength: length)
         guard let pointer = mmap(nil, length, PROT_READ, MAP_PRIVATE, fd, 0), pointer != MAP_FAILED else {

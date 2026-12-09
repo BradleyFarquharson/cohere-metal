@@ -7,6 +7,7 @@ extension Engine {
     /// (8 per layer x 24 layers) using Apple AMX-accelerated BLAS `cblas_ssyrk` on unlabeled calibration clips.
     /// Also saves layer residual snapshots x_0..x_24 for the first `saveStitchClips` clips for closed-form stitching.
     public func collectEncoderHessians(_ clips: [[Float]], outDir: URL, saveStitchClips: Int = 40) throws {
+        guard cfg.encoder.dim == 768 else { throw EngineError.badModel("compact-model calibration supports Nano only") }
         try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
         let c = cfg.encoder, D = c.dim, F = c.ffn, L = c.layers
         // Staging buffers for the 8 inputs of one layer: 6 x [maxT3, 768] f16 + 2 x [maxT3, 2304] f16 + x [maxT3, 768] f32
@@ -99,7 +100,7 @@ extension Engine {
 
                     pass = Pass(cbL, profiler: nil)
                     gemm(pass, "qkv", x: (xn, 0), mat: l.attnQkv, out: (qkv, 0), M: T3, N: 3 * D, K: D)
-                    normRope96(pass, buf: (qkv, 0), rows: T3, rowStride: 3 * D, qHeads: c.heads, kHeads: c.heads,
+                    normRope(pass, buf: (qkv, 0), rows: T3, rowStride: 3 * D, qHeads: c.heads, kHeads: c.heads,
                                qOff: 0, kOff: D, qwOff: l.attnQn, kwOff: l.attnKn, rope: true, eps: c.eps)
                     var e = pass.begin("attn_enc")
                     e.setComputePipelineState(encRefs.attnEnc)
@@ -267,7 +268,7 @@ extension Engine {
         gemm(pass, "ff1 down", x: (h, 0), mat: l.ff1Down, out: (x, 0), M: T3, N: D, K: F, scale: 0.5)
         rmsnorm(pass, x: x, wOff: l.normSelfAtt, y: xn, rows: T3, D: D, eps: c.eps)
         gemm(pass, "attn qkv", x: (xn, 0), mat: l.attnQkv, out: (qkv, 0), M: T3, N: 3 * D, K: D)
-        normRope96(pass, buf: (qkv, 0), rows: T3, rowStride: 3 * D, qHeads: c.heads, kHeads: c.heads,
+        normRope(pass, buf: (qkv, 0), rows: T3, rowStride: 3 * D, qHeads: c.heads, kHeads: c.heads,
                    qOff: 0, kOff: D, qwOff: l.attnQn, kwOff: l.attnKn, rope: true, eps: c.eps)
         var e = pass.begin("attn_enc")
         e.setComputePipelineState(encRefs.attnEnc)

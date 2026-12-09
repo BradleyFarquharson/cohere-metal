@@ -1,16 +1,18 @@
 """Plain fp32 PyTorch forward pass over the exported weights: the spec the Metal engine is checked against.
 
-    reference.py check <wav>...          same tokens as Cohere's own code? (dither off on both sides)
+    reference.py check [--model-dir LOCAL_SOURCE] <wav>...   same tokens as Cohere's code? (dither off on both sides)
     reference.py dump <wav> <out.npz>    intermediate tensors, to compare with the Metal engine stage by stage
     reference.py stats <manifest>        largest activation per stage over a manifest (fp16 headroom)
 
-Reads ~/.cache/cohere-metal/nano (export.py). Prints token ids and numbers only, never text.
+Reads COHERE_METAL_DIR (default ~/.cache/cohere-metal/nano, from export.py). Prints token ids and numbers only, never text.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
+import re
 import sys
 import wave
 from pathlib import Path
@@ -191,39 +193,43 @@ def transcribe_ids(W: Weights, audio: np.ndarray, mode: str = "clean", record: d
     enc = encoder(W, feats, record)
     if record is not None:
         record["enc"] = enc.clone()
-    return decode(W, enc, W.config["prompts"][mode], record)
-
-
-def hf_ids(audio: np.ndarray, mode: str) -> list[int]:
-    from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
-
-    global _hf
-    if "_hf" not in globals():
-        mid = "CohereLabs/cohere-transcribe-2.0-nano"
-        _hf = (AutoProcessor.from_pretrained(mid), AutoModelForSpeechSeq2Seq.from_pretrained(mid, dtype=torch.float32).eval())
-        _hf[0].feature_extractor.dither = 0.0
-    proc, model = _hf
-    inputs = proc.apply_transcription_request(audio, language="en", transcript_mode=mode)
-    with torch.inference_mode():
-        out = model.generate(**inputs)
-    return out[0].tolist()
+    prompts = W.config["prompts"]
+    return decode(W, enc, prompts.get("en", prompts)[mode], record)
 
 
 def main() -> int:
     cmd, *rest = sys.argv[1:]
+    if cmd == "check":
+        parser = argparse.ArgumentParser(prog="reference.py check")
+        parser.add_argument("--model-dir", type=Path, help="original local checkpoint (required if the export has no Hub commit)")
+        parser.add_argument("wavs", nargs="+")
+        args = parser.parse_args(rest)
+        if args.model_dir is not None and not args.model_dir.is_dir():
+            parser.error("--model-dir must be a local checkpoint directory")
     W = Weights()
     torch.set_grad_enabled(False)
     if cmd == "check":
+        from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
+
+        source = args.model_dir or W.config.get("source_repo", W.config["model"])
+        revision = None if args.model_dir else W.config.get("revision")
+        if args.model_dir is None and (not source or not re.fullmatch(r"[0-9a-f]{40}", revision or "")):
+            parser.error("this bundle has no pinned Hub source; pass --model-dir with the original checkpoint")
+        processor = AutoProcessor.from_pretrained(source, revision=revision)
+        model = AutoModelForSpeechSeq2Seq.from_pretrained(source, revision=revision, dtype=torch.float32).eval()
+        processor.feature_extractor.dither = 0.0
         same = 0
-        for path in rest:
+        for path in args.wavs:
             audio = read_wav(path)
             ours = transcribe_ids(W, audio)
-            theirs = hf_ids(audio, "clean")
+            inputs = processor.apply_transcription_request(audio, language="en", transcript_mode="clean")
+            theirs = model.generate(**inputs, max_length=W.config["max_length"], do_sample=False)[0].tolist()
             # HF output starts with the prompt too; compare the generated part
-            match = ours == theirs[: len(ours)] and len(theirs) == len(ours)
+            match = ours == theirs
             same += match
             print(f"{Path(path).name}: {'same' if match else 'DIFFERENT'} ({len(ours)} vs {len(theirs)} tokens)")
-        print(f"{same}/{len(rest)} identical")
+        print(f"{same}/{len(args.wavs)} identical")
+        return int(same != len(args.wavs))
     elif cmd == "dump":
         rec: dict = {}
         ids = transcribe_ids(W, read_wav(rest[0]), "clean", rec)

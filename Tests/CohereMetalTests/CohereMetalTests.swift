@@ -3,6 +3,25 @@ import XCTest
 @testable import CohereMetal
 
 final class CohereMetalTests: XCTestCase {
+    #if os(macOS)
+    func testEvalRejectsBeamWithTimestampsBeforeLoadingTheModel() throws {
+        let cli = Bundle(for: Self.self).bundleURL.deletingLastPathComponent().appendingPathComponent("cohere-metal")
+        try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: cli.path), "CLI product not built")
+        let output = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let process = Process(), error = Pipe()
+        process.executableURL = cli
+        process.environment = ["COHERE_METAL_DIR": output.path]
+        process.arguments = ["eval", "--beam", "--timestamps", "--manifest", "/dev/null", "--out", output.path]
+        process.standardError = error
+        try process.run()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 2)
+        let message = String(decoding: error.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        XCTAssertTrue(message.contains("--beam does not give word times"), message)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
+    }
+    #endif
+
     func testLoopDetection() {
         XCTAssertFalse(Engine.hasLoop("This is a normal dictation sentence about Apple Silicon."))
         XCTAssertFalse(Engine.hasLoop("one two three four five six seven eight nine"))

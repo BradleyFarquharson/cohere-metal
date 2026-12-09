@@ -2,7 +2,7 @@ import Accelerate
 import Foundation
 import Metal
 
-/// Cohere Transcribe 2.0 Nano on the GPU: audio in, text out. Not thread-safe; one transcription at a time.
+/// Cohere Transcribe 2.0 and Nano on the GPU: audio in, text out. Not thread-safe; one transcription at a time.
 public final class Engine {
     public enum Mode: String, Sendable { case verbatim, clean }
     /// Where the encoder runs. The decoder always runs on the GPU.
@@ -93,9 +93,12 @@ public final class Engine {
     public init(folder: URL = Model.defaultFolder, int4: Set<Role> = Set(Role.allCases), rows: [Role: Int] = [:],
                 encoder: EncoderBackend = .gpu) throws {
         gpu = try GPU()
-        neural = encoder == .neuralEngine ? try NeuralEncoder(folder: folder) : nil
         model = try Model(device: gpu.device, folder: folder)
         cfg = model.config
+        guard encoder != .neuralEngine || cfg.encoder.dim == 768 else {
+            throw EngineError.badModel("the Neural Engine encoder supports Nano only; use the GPU for the 2.15B model")
+        }
+        neural = encoder == .neuralEngine ? try NeuralEncoder(folder: folder) : nil
         detok = try Detokenizer(folder: folder)
 
         maxFrames = Int(Engine.maxClipSeconds * 16000) / cfg.mel.hop + 1
@@ -155,7 +158,7 @@ public final class Engine {
         x = bp(maxT3 * D * 4)
         xn = bp(maxT3 * D * 2)
         h = bp(maxT3 * F * 2)
-        qkv = bp((maxT3 + 32) * 3 * D * 2)  // attn_enc reads queries in blocks of 32
+        qkv = bp(maxT3 * 3 * D * 2)
         ah = bp(maxT3 * D * 2)
         g = bp(maxT3 * D * 2)
         g2 = bp(maxT3 * D * 2)
@@ -388,7 +391,7 @@ public final class Engine {
             let ff1Gu, ff1Down, attnQkv, attnO, convPw1, convPw2, ff2Gu, ff2Down: GemmMat
             let attnQn, attnKn, convDwW, convDwB: Int
         }
-        let melFrames, melStats, subConv0, subDw, rmsnorm, qkNormRope96, attnEnc, dwconvSilu, crossKVNormTranspose: MTLComputePipelineState
+        let melFrames, melStats, subConv0, subDw, rmsnorm, qkNormRope, attnEnc, dwconvSilu, crossKVNormTranspose: MTLComputePipelineState
         let melFilters, melWindow: Int
         let subConv0W, subConv0B, subDw1W, subDw1B, subDw2W, subDw2B: Int
         let subPw1, subPw2, subOut: GemmMat
@@ -458,9 +461,9 @@ public final class Engine {
             subConv0: try gpu.pipeline("sub_conv0"),
             subDw: try gpu.pipeline("sub_dw"),
             rmsnorm: try gpu.pipeline("rmsnorm_rows"),
-            qkNormRope96: try gpu.pipeline("qk_norm_rope96"),
-            attnEnc: try gpu.pipeline("attn_enc"),
-            dwconvSilu: try gpu.pipeline("dwconv_silu"),
+            qkNormRope: try gpu.pipeline(encoderKernels.rope),
+            attnEnc: try gpu.pipeline(encoderKernels.attention),
+            dwconvSilu: try gpu.pipeline(encoderKernels.convolution),
             crossKVNormTranspose: try gpu.pipeline("cross_kv_norm_transpose"),
             melFilters: model.offset("mel.filters"),
             melWindow: model.offset("mel.window"),
@@ -1213,11 +1216,11 @@ public final class Engine {
         e.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
     }
 
-    func normRope96(_ pass: Pass, buf: (MTLBuffer, Int), rows: Int, rowStride: Int, qHeads: Int,
+    func normRope(_ pass: Pass, buf: (MTLBuffer, Int), rows: Int, rowStride: Int, qHeads: Int,
                             kHeads: Int, qOff: Int, kOff: Int, qwOff: Int, kwOff: Int, rope: Bool, eps: Double) {
         let nsg = 4
-        let e = pass.begin("qk_norm_rope96")
-        e.setComputePipelineState(encRefs.qkNormRope96)
+        let e = pass.begin("qk_norm_rope")
+        e.setComputePipelineState(encRefs.qkNormRope)
         e.setBuffer(buf.0, offset: buf.1, index: 0)
         e.setBuffer(model.buffer, offset: qwOff, index: 1)
         e.setBuffer(model.buffer, offset: kwOff, index: 2)
@@ -1282,7 +1285,7 @@ public final class Engine {
         gemm(pass, "gemm silu 256x256", x: (sub1, 0), mat: encRefs.subPw1, out: (sub1p, 0), M: T2 * 32, N: 256, K: 256)
         dw(sub1p, sub2, Ti: T2, To: T3, Fi: 32, wOff: encRefs.subDw2W, bOff: encRefs.subDw2B)
         gemm(pass, "gemm silu 256x256", x: (sub2, 0), mat: encRefs.subPw2, out: (sub2p, 0), M: T3 * 16, N: 256, K: 256)
-        gemm(pass, "gemm float 768x4096", x: (sub2p, 0), mat: encRefs.subOut, out: (x, 0), M: T3, N: D, K: 4096)
+        gemm(pass, "gemm float \(D)x4096", x: (sub2p, 0), mat: encRefs.subOut, out: (x, 0), M: T3, N: D, K: 4096)
 
         var tBytes = Int32(T3)
         for (i, l) in encRefs.layers.enumerated() {
@@ -1292,12 +1295,12 @@ public final class Engine {
             }
             // feed-forward 1 (half step)
             rmsnorm(pass, x: x, wOff: l.normFF1, y: xn, rows: T3, D: D, eps: c.eps)
-            gemm(pass, "gemm swiglu 2304x768", x: (xn, 0), mat: l.ff1Gu, out: (h, 0), M: T3, N: F, K: D)
-            gemm(pass, "gemm residual 768x2304", x: (h, 0), mat: l.ff1Down, out: (x, 0), M: T3, N: D, K: F, scale: 0.5)
+            gemm(pass, "gemm swiglu \(F)x\(D)", x: (xn, 0), mat: l.ff1Gu, out: (h, 0), M: T3, N: F, K: D)
+            gemm(pass, "gemm residual \(D)x\(F)", x: (h, 0), mat: l.ff1Down, out: (x, 0), M: T3, N: D, K: F, scale: 0.5)
             // self-attention
             rmsnorm(pass, x: x, wOff: l.normSelfAtt, y: xn, rows: T3, D: D, eps: c.eps)
-            gemm(pass, "gemm store 2304x768", x: (xn, 0), mat: l.attnQkv, out: (qkv, 0), M: T3, N: 3 * D, K: D)
-            normRope96(pass, buf: (qkv, 0), rows: T3, rowStride: 3 * D, qHeads: c.heads, kHeads: c.heads, qOff: 0, kOff: D,
+            gemm(pass, "gemm store \(3 * D)x\(D)", x: (xn, 0), mat: l.attnQkv, out: (qkv, 0), M: T3, N: 3 * D, K: D)
+            normRope(pass, buf: (qkv, 0), rows: T3, rowStride: 3 * D, qHeads: c.heads, kHeads: c.heads, qOff: 0, kOff: D,
                        qwOff: l.attnQn, kwOff: l.attnKn, rope: true, eps: c.eps)
             e = pass.begin("attn_enc")
             e.setComputePipelineState(encRefs.attnEnc)
@@ -1305,10 +1308,10 @@ public final class Engine {
             e.setBuffer(ah, offset: 0, index: 1)
             e.setBytes(&tBytes, length: 4, index: 2)
             e.dispatchThreadgroups(MTLSize(width: (T3 + 31) / 32, height: c.heads, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
-            gemm(pass, "gemm residual 768x768", x: (ah, 0), mat: l.attnO, out: (x, 0), M: T3, N: D, K: D)
+            gemm(pass, "gemm residual \(D)x\(D)", x: (ah, 0), mat: l.attnO, out: (x, 0), M: T3, N: D, K: D)
             // convolution module
             rmsnorm(pass, x: x, wOff: l.normConv, y: xn, rows: T3, D: D, eps: c.eps)
-            gemm(pass, "gemm glu 768x768", x: (xn, 0), mat: l.convPw1, out: (g, 0), M: T3, N: D, K: D)
+            gemm(pass, "gemm glu \(D)x\(D)", x: (xn, 0), mat: l.convPw1, out: (g, 0), M: T3, N: D, K: D)
             e = pass.begin("dwconv_silu")
             e.setComputePipelineState(encRefs.dwconvSilu)
             e.setBuffer(g, offset: 0, index: 0)
@@ -1317,11 +1320,11 @@ public final class Engine {
             e.setBuffer(g2, offset: 0, index: 3)
             e.setBytes(&tBytes, length: 4, index: 4)
             e.dispatchThreadgroups(MTLSize(width: D / 256, height: (T3 + 3) / 4, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-            gemm(pass, "gemm residual 768x768", x: (g2, 0), mat: l.convPw2, out: (x, 0), M: T3, N: D, K: D)
+            gemm(pass, "gemm residual \(D)x\(D)", x: (g2, 0), mat: l.convPw2, out: (x, 0), M: T3, N: D, K: D)
             // feed-forward 2 (half step)
             rmsnorm(pass, x: x, wOff: l.normFF2, y: xn, rows: T3, D: D, eps: c.eps)
-            gemm(pass, "gemm swiglu 2304x768", x: (xn, 0), mat: l.ff2Gu, out: (h, 0), M: T3, N: F, K: D)
-            gemm(pass, "gemm residual 768x2304", x: (h, 0), mat: l.ff2Down, out: (x, 0), M: T3, N: D, K: F, scale: 0.5)
+            gemm(pass, "gemm swiglu \(F)x\(D)", x: (xn, 0), mat: l.ff2Gu, out: (h, 0), M: T3, N: F, K: D)
+            gemm(pass, "gemm residual \(D)x\(F)", x: (h, 0), mat: l.ff2Down, out: (x, 0), M: T3, N: D, K: F, scale: 0.5)
             heads?.capture(pass, layer: i, x: x, rows: T3)
         }
         rmsnorm(pass, x: x, wOff: encRefs.encOutNorm, y: enc, rows: T3, D: D, eps: c.eps)
@@ -1501,6 +1504,13 @@ public final class Engine {
         }
     }
 
+    // Model.check accepts only these two encoder layouts.
+    private var encoderKernels: (rope: String, attention: String, convolution: String) {
+        cfg.encoder.dim == 768
+            ? ("qk_norm_rope96", "attn_enc", "dwconv_silu")
+            : ("qk_norm_rope160", "attn_enc160", "dwconv_silu1280")
+    }
+
     /// Compiles every pipeline up front so the first transcription doesn't pay for it.
     private func warmPipelines() throws {
         let encQ8 = model.entries["enc.0.ff1.gu.w"]?.dtype == "i8"
@@ -1523,7 +1533,7 @@ public final class Engine {
                 }
             }
         }
-        for name in ["rmsnorm_rows", "qk_norm_rope96", "attn_enc", "dwconv_silu", "sub_conv0", "sub_dw",
+        for name in ["rmsnorm_rows", encoderKernels.rope, encoderKernels.attention, encoderKernels.convolution, "sub_conv0", "sub_dw",
                      "mel_frames", "mel_stats", "cross_kv_norm_transpose", "quantize_rows", "quantize_rows_q4",
                      "dec_prep", "dec_self_attn", "dec_self_attn_one",
                      "dec_cross_attn", "dec_next", "dec_embed"] {

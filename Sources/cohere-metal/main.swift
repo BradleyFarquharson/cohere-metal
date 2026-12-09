@@ -3,7 +3,7 @@ import CohereMetal
 import Foundation
 
 let usage = """
-cohere-metal: Cohere Transcribe 2.0 Nano on the Mac's GPU.
+cohere-metal: Cohere Transcribe 2.0 and Nano on the Mac's GPU.
 
   cohere-metal transcribe [--language <code>|auto] [--verbatim] [--timing] [--timestamps | --srt | --vtt] [--compact <dir>] [--beam] <audio>...
       Prints the transcript of each file (any format macOS can read: wav, m4a, mp3, flac, ...).
@@ -16,7 +16,7 @@ cohere-metal: Cohere Transcribe 2.0 Nano on the Mac's GPU.
   cohere-metal align [--language <code>] [--timing] [--srt | --vtt] [--] <audio> <text>
       Force-aligns an existing transcript to an audio clip (<= 35 s) without running the decoder.
       The text may start with a dash ("- Hello there."); after -- nothing is read as an option.
-  cohere-metal eval --manifest m.jsonl --out r.jsonl [--language <code>|auto] [--verbatim] [--timestamps] [--compact <dir>] [--beam]
+  cohere-metal eval --manifest m.jsonl --out r.jsonl [--language <code>|auto] [--verbatim] [--timestamps | --beam] [--compact <dir>]
       Transcribes every clip in a manifest ({"id", "wav"} per line) and writes {"id", "hyp", "proc_s"} per line,
       plus r.jsonl.meta.json. Used by bench/librispeech.sh. --timestamps adds "words": [[text, start, end], ...].
   cohere-metal bench <audio> [n] [--compact <dir>]   times n runs of one file (default 20); --timestamps times them with word times
@@ -126,6 +126,9 @@ func loadedEngine() throws -> (engine: Engine, load: Double, ready: Double) {
 }
 
 do {
+    if (args.first == "eval" || args.first == "transcribe") && args.contains("--beam") && timestamps {
+        fail("--beam does not give word times yet; leave out --beam or --timestamps")
+    }
     switch args.first {
     case "transcribe":
         var files: [String] = []
@@ -141,7 +144,7 @@ do {
         }
         if files.isEmpty { fail(usage) }
         if let compactDir = option("--compact", in: args) ?? ProcessInfo.processInfo.environment["COHERE_METAL_COMPACT"] {
-            if timestamps { fail("--timestamps, --srt and --vtt need the full model; leave out --compact") }
+            if timestamps { fail("--timestamps, --srt and --vtt need the standard Nano bundle; leave out --compact") }
             let ce = try CompactEngine(folder: URL(fileURLWithPath: compactDir, isDirectory: true))
             for path in files {
                 let audio = try readAudio(path)
@@ -164,7 +167,6 @@ do {
     if let s = option("--skip-dec", in: args) {
         engine.skipDecLayers = Set(s.split(separator: ",").compactMap { Int($0) })
     }
-        if args.contains("--beam") && timestamps { fail("--beam does not give word times yet; leave out --beam or --timestamps") }
         for path in files {
             let audio = try readAudio(path)
             if args.contains("--beam") {

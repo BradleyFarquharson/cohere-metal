@@ -128,6 +128,8 @@ def main():
     if len(sys.argv) < 4:
         print("Usage: export_compact.py <hessian_dir> <enc_kind: q3bp|nf3|nf2|nf4> <out_dir> [--dec q4|nf3|nf4] [--emb q4|nf4|nf3] [--skip-enc i,j,...]")
         sys.exit(1)
+    if INDEX["config"]["encoder"]["dim"] != 768:
+        sys.exit("compact export supports Cohere Transcribe 2.0 Nano only")
     h_dir = Path(sys.argv[1])
     enc_kind = sys.argv[2]  # q3bp, nf3, nf2, nf4
     out_dir = Path(sys.argv[3])

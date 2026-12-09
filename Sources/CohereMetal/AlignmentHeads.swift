@@ -49,10 +49,7 @@ final class AlignmentHeads {
         self.model = model
         let device = gpu.device
         guard let url = Bundle.module.url(forResource: "Alignment", withExtension: "metal") else { throw EngineError.missingKernels }
-        let options = MTLCompileOptions()
-        options.languageVersion = .version4_0
-        options.mathMode = .fast
-        let library = try device.makeLibrary(source: String(contentsOf: url, encoding: .utf8), options: options)
+        let library = try device.makeLibrary(source: String(contentsOf: url, encoding: .utf8), options: GPU.metal4Options())
         self.library = library
         func pipe(_ name: String) throws -> MTLComputePipelineState {
             try device.makeComputePipelineState(function: library.makeFunction(name: name)!)

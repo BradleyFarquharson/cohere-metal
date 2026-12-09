@@ -840,16 +840,20 @@ public final class Engine {
 
     /// Tile for the sequence matrix multiply (rows, columns, simdgroups), tuned across M3 Ultra, M4 Pro, M5 Pro,
     /// M5 Max, and M5 Ultra via `gemmbench` (fp16 and native Metal 4 int8).
+    /// (768, 2304) and (768, 768) unpaired are the residual multiplies. They must never get 16x32/4 or 32x16/4: on
+    /// some GPUs those tiles' simdgroups hold overlapping parts of the output, so the residual epilogue adds those
+    /// elements twice and the two adds race (#7). `gemmbench residual` lists the tiles that do it on a GPU, and
+    /// `gemmbench` leaves them out of a residual shape's ranking.
     static func gemmTile(profile: GPUProfile = .apple9Compact, isQ8: Bool = false, M: Int, N: Int, K: Int, paired: Bool) -> (Int, Int, Int) {
         switch profile {
         case .apple10Wide:
             if isQ8 {
                 switch (N, K, paired) {
                 case (2304, 768, true):  return M <= 50 ? (32, 16, 4) : M <= 110 ? (32, 16, 4) : (64, 32, 4)
-                case (768, 2304, false): return M <= 110 ? (32, 16, 4) : (32, 32, 4)
+                case (768, 2304, false): return (32, 32, 4)
                 case (2304, 768, false): return M <= 110 ? (16, 32, 4) : (64, 32, 4)
                 case (768, 768, true):   return M <= 110 ? (32, 16, 4) : (32, 16, 4)
-                case (768, 768, false):  return M <= 110 ? (16, 32, 2) : (32, 16, 4)
+                case (768, 768, false):  return M <= 110 ? (16, 32, 2) : (16, 64, 4)
                 default: break
                 }
             }
@@ -873,7 +877,7 @@ public final class Engine {
                 case (768, 2304, false): return M <= 110 ? (16, 32, 2) : (32, 64, 2)
                 case (2304, 768, false): return M <= 50 ? (16, 32, 4) : (16, 128, 4)
                 case (768, 768, true):   return M <= 50 ? (16, 32, 4) : M <= 110 ? (16, 32, 2) : (32, 64, 2)
-                case (768, 768, false):  return M <= 50 ? (32, 16, 4) : M <= 110 ? (32, 32, 4) : (16, 64, 2)
+                case (768, 768, false):  return M <= 110 ? (32, 32, 4) : (16, 64, 2)
                 default: break
                 }
             }
@@ -894,10 +898,10 @@ public final class Engine {
             if isQ8 {
                 switch (N, K, paired) {
                 case (2304, 768, true):  return M <= 50 ? (16, 32, 4) : M <= 110 ? (8, 64, 4) : (8, 32, 2)
-                case (768, 2304, false): return M <= 50 ? (16, 32, 4) : M <= 110 ? (8, 32, 2) : (16, 32, 4)
+                case (768, 2304, false): return (8, 32, 2)
                 case (2304, 768, false): return M <= 110 ? (16, 32, 4) : (16, 64, 4)
                 case (768, 768, true):   return M <= 110 ? (8, 32, 2) : (16, 32, 4)
-                case (768, 768, false):  return M <= 50 ? (16, 32, 4) : M <= 110 ? (8, 32, 2) : (16, 32, 4)
+                case (768, 768, false):  return (8, 32, 2)
                 default: break
                 }
             }
@@ -905,10 +909,10 @@ public final class Engine {
             case (256, 256, false):  return M <= 2000 ? (16, 32, 4) : (16, 64, 4)
             case (768, 4096, false): return M <= 50 ? (16, 32, 4) : M <= 110 ? (8, 32, 2) : (16, 32, 4)
             case (2304, 768, true):  return M <= 50 ? (16, 32, 4) : M <= 110 ? (8, 32, 2) : (8, 32, 2)
-            case (768, 2304, false): return M <= 50 ? (16, 32, 4) : M <= 110 ? (8, 32, 2) : (16, 32, 4)
+            case (768, 2304, false): return (8, 32, 2)
             case (2304, 768, false): return M <= 50 ? (16, 32, 4) : M <= 110 ? (8, 64, 4) : (16, 64, 2)
             case (768, 768, true):   return M <= 50 ? (16, 32, 4) : M <= 110 ? (8, 32, 2) : (16, 32, 4)
-            case (768, 768, false):  return M <= 50 ? (16, 32, 4) : M <= 110 ? (8, 32, 2) : (16, 32, 4)
+            case (768, 768, false):  return M <= 110 ? (8, 32, 2) : M <= 190 ? (8, 64, 4) : (32, 32, 4)
             case (2048, 768, false): return M <= 110 ? (8, 64, 4) : (16, 64, 4)
             case (8192, 768, false): return M <= 50 ? (16, 32, 2) : (16, 32, 2)
             default: return (16, 32, 2)

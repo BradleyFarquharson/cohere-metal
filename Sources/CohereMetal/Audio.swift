@@ -52,15 +52,15 @@ public enum AudioLoader {
     }
 
     /// Converts signed 16-bit little-endian 16 kHz mono PCM bytes into normalized float samples in [-1, 1).
+    /// The bytes may start at any address (a slice of a larger buffer, say); a trailing odd byte is ignored.
     public static func fromPCM16(_ data: Data) -> [Float] {
         let count = data.count / MemoryLayout<Int16>.size
         guard count > 0 else { return [] }
         var out = [Float](repeating: 0, count: count)
         let scale: Float = 1.0 / 32768.0
         data.withUnsafeBytes { raw in
-            let src = raw.bindMemory(to: Int16.self)
             for i in 0..<count {
-                out[i] = Float(Int16(littleEndian: src[i])) * scale
+                out[i] = Float(Int16(littleEndian: raw.loadUnaligned(fromByteOffset: i * 2, as: Int16.self))) * scale
             }
         }
         return out

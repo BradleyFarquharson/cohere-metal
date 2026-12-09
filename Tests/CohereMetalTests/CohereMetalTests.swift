@@ -43,6 +43,22 @@ final class CohereMetalTests: XCTestCase {
         XCTAssertEqual(floats[1], 0.5, accuracy: 1e-6)
         XCTAssertEqual(floats[2], -0.5, accuracy: 1e-6)
         XCTAssertEqual(floats[3], -1.0, accuracy: 1e-6)
+
+    }
+
+    func testPCM16ConversionAtOddAddress() {
+        // Samples behind a one-byte header, taken as a slice: the PCM then starts at an odd address, where an Int16
+        // must not be read through a typed pointer. Long enough that Data keeps it on the heap rather than inline.
+        let samples = (0..<64).map { Int16(truncatingIfNeeded: $0 &* 1021 &- 32768) }
+        var framed = Data([0x7f])
+        for sample in samples {
+            var le = sample.littleEndian
+            framed.append(Data(bytes: &le, count: 2))
+        }
+        framed.append(0x01)  // an odd byte at the end is dropped
+        let pcm = framed.dropFirst()
+        pcm.withUnsafeBytes { XCTAssertEqual(Int(bitPattern: $0.baseAddress!) % 2, 1, "the slice should start at an odd address") }
+        XCTAssertEqual(AudioLoader.fromPCM16(pcm), samples.map { Float($0) / 32768 })
     }
 
     func testWordTimesSplitAndForcedAlign() {

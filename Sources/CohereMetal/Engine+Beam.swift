@@ -10,7 +10,8 @@ extension Engine {
         public let timing: Timing
         /// The tokens decoded for `text`, counted like `Timing.tokens`: the end token included when the decode reached it.
         public let tokens: Int
-        /// Whether the decode of every chunk ended with the end token. False when one stopped at `max_length` instead.
+        /// Whether the text of every chunk ended with the end token. False when a chunk's text stopped at `max_length`,
+        /// or when no beam text ended within the beam budget.
         public let reachedEnd: Bool
     }
 
@@ -452,7 +453,9 @@ extension Engine {
         func normScore(_ f: (tokens: [Int], logP: Double)) -> Double {
             f.logP / pow(Double(max(f.tokens.count, 1)), lengthAlpha)
         }
-        let best = finished.max { normScore($0) < normScore($1) }
+        // A text that reached the end token wins over one that the budget or the early stop cut short.
+        let ended = finished.filter { $0.tokens.last == cfg.eos }
+        let best = (ended.isEmpty ? finished : ended).max { normScore($0) < normScore($1) }
         let winner = best.map { detok.decode($0.tokens) } ?? greedyText
         timing.decoder = Date().timeIntervalSince(t1) - timing.encoder
         return BeamResult(text: winner, greedyText: greedyText, minMargin: minMargin, didBeam: true, timing: timing,

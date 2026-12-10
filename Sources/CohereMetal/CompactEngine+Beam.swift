@@ -393,7 +393,9 @@ extension CompactEngine {
         func finalScore(_ f: (tokens: [Int], logP: Double)) -> Double {
             f.logP / pow(Double(max(f.tokens.count, 1)), lengthAlpha)
         }
-        let best = finished.max(by: { finalScore($0) < finalScore($1) })
+        // A text that reached the end token wins over one that the budget or the early stop cut short.
+        let ended = finished.filter { $0.tokens.last == cfg.eos }
+        let best = (ended.isEmpty ? finished : ended).max(by: { finalScore($0) < finalScore($1) })
         let bestText = best.map { detok.decode($0.tokens) } ?? greedyText
         timing.decoder = Date().timeIntervalSince(t1) - timing.encoder
         return Engine.BeamResult(text: bestText, greedyText: greedyText, minMargin: minMargin, didBeam: true, timing: timing,

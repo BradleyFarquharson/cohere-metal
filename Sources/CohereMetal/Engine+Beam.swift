@@ -80,8 +80,11 @@ extension Engine {
     /// Word-Only Uncertainty-Gated Length-Normalized Micro-Beam Search (opt-in via `--beam`, OFF by default).
     /// Confident clips (word min_margin >= marginTau, ~90% of clips) pay ~0 extra compute; uncertain clips
     /// run Beam-4 directly from the already-computed `crossKV` with Wu et al. length normalization (`alpha = 0.8`).
+    /// `isCancelled` is read before each chunk and between decoder steps; when it returns true, the search stops and
+    /// throws `CancellationError`.
     public func transcribeBeam(_ audio: [Float], mode: Mode = .clean, language: String = "en",
-                               beamWidth: Int = 4, marginTau: Float = 0.5, lengthAlpha: Double = 0.8) throws -> BeamResult {
+                               beamWidth: Int = 4, marginTau: Float = 0.5, lengthAlpha: Double = 0.8,
+                               isCancelled: () -> Bool = { false }) throws -> BeamResult {
         if beamState == nil { beamState = try BeamState(engine: self) }
         let limit = Int((cfg.mel.max_clip_s - cfg.mel.overlap_s) * 16000)
         let chunks = audio.count <= limit ? [audio[...]] : Engine.split(audio, config: cfg.mel)
@@ -92,8 +95,9 @@ extension Engine {
         var reachedEnd = true
         for chunk in chunks {
             guard Engine.peakAmplitude(chunk) >= Engine.silencePeakThreshold else { continue }
-            let r = try transcribeChunkBeam(chunk, mode: mode, language: language,
-                                            beamWidth: beamWidth, marginTau: marginTau, lengthAlpha: lengthAlpha)
+            if isCancelled() { throw CancellationError() }
+            let r = try transcribeChunkBeam(chunk, mode: mode, language: language, beamWidth: beamWidth,
+                                            marginTau: marginTau, lengthAlpha: lengthAlpha, isCancelled: isCancelled)
             totalTiming.add(r.timing)
             tokens += r.tokens
             reachedEnd = reachedEnd && r.reachedEnd
@@ -273,8 +277,8 @@ extension Engine {
         return (0..<k).map { (topIds[$0], Double(topVals[$0]) - lse) }
     }
 
-    private func transcribeChunkBeam(_ audio: ArraySlice<Float>, mode: Mode, language: String,
-                                     beamWidth: Int, marginTau: Float, lengthAlpha: Double) throws -> BeamResult {
+    private func transcribeChunkBeam(_ audio: ArraySlice<Float>, mode: Mode, language: String, beamWidth: Int,
+                                     marginTau: Float, lengthAlpha: Double, isCancelled: () -> Bool) throws -> BeamResult {
         var timing = Timing()
         let (T, T1, T2, T3) = frames(audio.count)
         guard T >= 2 else {
@@ -309,9 +313,11 @@ extension Engine {
         initIndirectArgs(idle: false)
         var encodedSteps = 0
         var inflight: [MTLCommandBuffer] = [cb]
+        var cancelled = false
         while encodedSteps < maxSteps && st[1] == 0 {
             while inflight.count >= 2 { inflight.removeFirst().waitUntilCompleted() }
             if st[1] != 0 { break }
+            if isCancelled() { cancelled = true; break }
             let n = min(8, maxSteps - encodedSteps)
             let cbStep = gpu.queue.makeCommandBuffer()!
             let sp = Pass(cbStep, profiler: profiler)
@@ -323,6 +329,7 @@ extension Engine {
         }
         for c in inflight { c.waitUntilCompleted() }
         if let err = cb.error ?? inflight.compactMap(\.error).first { throw err }
+        if cancelled { throw CancellationError() }
 
         let count = Int(st[0]) + 2
         let greedyIds = (prompt.count..<min(count, maxLen)).map { Int(tok[$0]) }
@@ -375,6 +382,7 @@ extension Engine {
         let maxBeamSteps = min(maxSteps, max(greedyIds.count + 24, 32))
         var step = 0
         while !active.isEmpty && step < maxBeamSteps {
+            if isCancelled() { throw CancellationError() }
             let pos = prompt.count + step
             let cbB = gpu.queue.makeCommandBuffer()!
             let passB = Pass(cbB, profiler: profiler)

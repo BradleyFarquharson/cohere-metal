@@ -78,6 +78,11 @@ extension Engine {
         }
     }
 
+    /// Builds the beam search's pipelines and buffers, which the first `transcribeBeam` call builds otherwise.
+    public func prepareBeamSearch() throws {
+        if beamState == nil { beamState = try BeamState(engine: self) }
+    }
+
     /// Word-Only Uncertainty-Gated Length-Normalized Micro-Beam Search (opt-in via `--beam`, OFF by default).
     /// Confident clips (word min_margin >= marginTau, ~90% of clips) pay ~0 extra compute; uncertain clips
     /// run Beam-4 directly from the already-computed `crossKV` with Wu et al. length normalization (`alpha = 0.8`).
@@ -87,7 +92,7 @@ extension Engine {
     public func transcribeBeam(_ audio: [Float], mode: Mode = .clean, language: String = "en",
                                beamWidth: Int = 4, marginTau: Float = 0.5, lengthAlpha: Double = 0.8,
                                maxBeamTokens: Int? = nil, isCancelled: () -> Bool = { false }) throws -> BeamResult {
-        if beamState == nil { beamState = try BeamState(engine: self) }
+        try prepareBeamSearch()
         let limit = Int((cfg.mel.max_clip_s - cfg.mel.overlap_s) * 16000)
         let chunks = audio.count <= limit ? [audio[...]] : Engine.split(audio, config: cfg.mel)
         var texts: [String] = [], greedyTexts: [String] = []

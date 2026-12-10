@@ -53,12 +53,17 @@ final class CompactBeamState {
 }
 
 extension CompactEngine {
+    /// Builds the beam search's pipelines and buffers, which the first `transcribeBeam` call builds otherwise.
+    public func prepareBeamSearch() throws {
+        if beamState == nil { beamState = try CompactBeamState(engine: self) }
+    }
+
     /// Word-only uncertainty-gated length-normalized micro-beam search on CompactEngine (requires q4_g32 decoder).
     /// `maxBeamTokens` and `isCancelled` work as in `Engine.transcribeBeam`.
     public func transcribeBeam(_ audio: [Float], mode: Engine.Mode = .clean, language: String = "en",
                                beamWidth: Int = 4, marginTau: Float = 0.5, lengthAlpha: Double = 0.8,
                                maxBeamTokens: Int? = nil, isCancelled: () -> Bool = { false }) throws -> Engine.BeamResult {
-        if beamState == nil { beamState = try CompactBeamState(engine: self) }
+        try prepareBeamSearch()
         let limit = Int((cfg.mel.max_clip_s - cfg.mel.overlap_s) * 16000)
         let chunks = audio.count <= limit ? [audio[...]] : Engine.split(audio, config: cfg.mel)
         var texts: [String] = [], greedyTexts: [String] = []

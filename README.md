@@ -62,7 +62,7 @@ The same GPU engine also runs [Cohere Transcribe 2.0 (2.15B)](https://huggingfac
 COHERE_METAL_DIR="$HOME/.cache/cohere-metal/full-q8q4" .build/release/cohere-metal transcribe recording.m4a
 ```
 
-In Swift, pass the exported directory to `Engine(folder:)`. The 8-bit version stores the encoder at 8 bits and the decoder at 4. It is as accurate as the fp16 one, is at least as fast on most clips, and uses half the GPU memory, so there is little reason to export fp16 (leave out the two `--…-quant` options, and it goes to `~/.cache/cohere-metal/full`). Word timestamps, forced alignment, the Neural Engine encoder and the separate 200 MB compact model are Nano-only. The other tables on this page describe Nano.
+In Swift, pass the exported directory to `Engine(folder:)`. The 8-bit version stores the encoder at 8 bits and the decoder at 4. It is as accurate as the fp16 one, is at least as fast on most clips, uses half the GPU memory, and includes the word timestamp and forced-alignment heads (layer 8 CTC + layer 24 word-boundary), so there is little reason to export fp16 (leave out the two `--…-quant` options and it goes to `~/.cache/cohere-metal/full` without alignment heads to stay under 4 GiB, unless `--include-alignment` is passed). The Neural Engine encoder and the separate 200 MB compact model remain Nano-only. The other tables on this page describe Nano.
 
 On the same M5 Pro, scored the same way and timed in one sitting, the 2.15B model makes fewer errors and runs about 3x slower than Nano:
 

@@ -54,10 +54,10 @@ final class CompactBeamState {
 
 extension CompactEngine {
     /// Word-only uncertainty-gated length-normalized micro-beam search on CompactEngine (requires q4_g32 decoder).
-    /// `isCancelled` works as in `Engine.transcribeBeam`.
+    /// `maxBeamTokens` and `isCancelled` work as in `Engine.transcribeBeam`.
     public func transcribeBeam(_ audio: [Float], mode: Engine.Mode = .clean, language: String = "en",
                                beamWidth: Int = 4, marginTau: Float = 0.5, lengthAlpha: Double = 0.8,
-                               isCancelled: () -> Bool = { false }) throws -> Engine.BeamResult {
+                               maxBeamTokens: Int? = nil, isCancelled: () -> Bool = { false }) throws -> Engine.BeamResult {
         if beamState == nil { beamState = try CompactBeamState(engine: self) }
         let limit = Int((cfg.mel.max_clip_s - cfg.mel.overlap_s) * 16000)
         let chunks = audio.count <= limit ? [audio[...]] : Engine.split(audio, config: cfg.mel)
@@ -69,8 +69,8 @@ extension CompactEngine {
         for chunk in chunks {
             guard Engine.peakAmplitude(chunk) >= Engine.silencePeakThreshold else { continue }
             if isCancelled() { throw CancellationError() }
-            let r = try transcribeChunkBeam(chunk, mode: mode, language: language, beamWidth: beamWidth,
-                                            marginTau: marginTau, lengthAlpha: lengthAlpha, isCancelled: isCancelled)
+            let r = try transcribeChunkBeam(chunk, mode: mode, language: language, beamWidth: beamWidth, marginTau: marginTau,
+                                            lengthAlpha: lengthAlpha, maxBeamTokens: maxBeamTokens, isCancelled: isCancelled)
             totalTiming.add(r.timing)
             tokens += r.tokens
             reachedEnd = reachedEnd && r.reachedEnd
@@ -228,8 +228,8 @@ extension CompactEngine {
         return (0..<k).map { (topIds[$0], Double(topVals[$0]) - lse) }
     }
 
-    private func transcribeChunkBeam(_ audio: ArraySlice<Float>, mode: Engine.Mode, language: String, beamWidth: Int,
-                                     marginTau: Float, lengthAlpha: Double, isCancelled: () -> Bool) throws -> Engine.BeamResult {
+    private func transcribeChunkBeam(_ audio: ArraySlice<Float>, mode: Engine.Mode, language: String, beamWidth: Int, marginTau: Float,
+                                     lengthAlpha: Double, maxBeamTokens: Int?, isCancelled: () -> Bool) throws -> Engine.BeamResult {
         var timing = Engine.Timing()
         let T = audio.count / cfg.mel.hop
         guard T >= 2 else {
@@ -319,7 +319,8 @@ extension CompactEngine {
             }
         }
 
-        let maxBeamSteps = min(maxSteps, max(greedyIds.count + 24, 32))
+        // Each step adds one token to a beam that holds one after the first expansion.
+        let maxBeamSteps = min(maxSteps, maxBeamTokens.map { max($0 - 1, 0) } ?? max(greedyIds.count + 24, 32))
         var step = 0
         let dc = cfg.decoder
         while !active.isEmpty && step < maxBeamSteps {

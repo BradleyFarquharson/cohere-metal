@@ -63,12 +63,14 @@ extension CompactEngine {
         var minMargin: Float = 1e9, anyBeam = false
         var totalTiming = Engine.Timing()
         var tokens = 0
+        var reachedEnd = true
         for chunk in chunks {
             guard Engine.peakAmplitude(chunk) >= Engine.silencePeakThreshold else { continue }
             let r = try transcribeChunkBeam(chunk, mode: mode, language: language,
                                             beamWidth: beamWidth, marginTau: marginTau, lengthAlpha: lengthAlpha)
             totalTiming.add(r.timing)
             tokens += r.tokens
+            reachedEnd = reachedEnd && r.reachedEnd
             if !r.text.isEmpty { texts.append(r.text) }
             if !r.greedyText.isEmpty { greedyTexts.append(r.greedyText) }
             if r.minMargin < minMargin { minMargin = r.minMargin }
@@ -76,7 +78,7 @@ extension CompactEngine {
         }
         let sep = Engine.separator(language)
         return Engine.BeamResult(text: texts.joined(separator: sep), greedyText: greedyTexts.joined(separator: sep),
-                                 minMargin: minMargin, didBeam: anyBeam, timing: totalTiming, tokens: tokens)
+                                 minMargin: minMargin, didBeam: anyBeam, timing: totalTiming, tokens: tokens, reachedEnd: reachedEnd)
     }
 
     private func encodeGreedyMarginSteps(_ sp: Pass, bs: CompactBeamState, count: Int, S: Int, firstRows: Int) {
@@ -227,7 +229,9 @@ extension CompactEngine {
                                      beamWidth: Int, marginTau: Float, lengthAlpha: Double) throws -> Engine.BeamResult {
         var timing = Engine.Timing()
         let T = audio.count / cfg.mel.hop
-        guard T >= 2 else { return Engine.BeamResult(text: "", greedyText: "", minMargin: 1e9, didBeam: false, timing: timing, tokens: 0) }
+        guard T >= 2 else {
+            return Engine.BeamResult(text: "", greedyText: "", minMargin: 1e9, didBeam: false, timing: timing, tokens: 0, reachedEnd: true)
+        }
         guard let prompt = cfg.prompts[language]?[mode.rawValue] else { throw EngineError.badModel("unsupported lang \(language)") }
         let bs = beamState!
         let B = min(max(beamWidth, 1), CompactBeamState.maxBeams)
@@ -272,7 +276,7 @@ extension CompactEngine {
         if minMargin >= marginTau || B <= 1 {
             timing.decoder = Date().timeIntervalSince(t1) - timing.encoder
             return Engine.BeamResult(text: greedyText, greedyText: greedyText, minMargin: minMargin, didBeam: false, timing: timing,
-                                     tokens: greedyIds.count)
+                                     tokens: greedyIds.count, reachedEnd: greedyIds.last == cfg.eos)
         }
 
         // Uncertain word detected -> Beam-B directly over already-computed crossKV!
@@ -386,6 +390,6 @@ extension CompactEngine {
         let bestText = best.map { detok.decode($0.tokens) } ?? greedyText
         timing.decoder = Date().timeIntervalSince(t1) - timing.encoder
         return Engine.BeamResult(text: bestText, greedyText: greedyText, minMargin: minMargin, didBeam: true, timing: timing,
-                                 tokens: best?.tokens.count ?? greedyIds.count)
+                                 tokens: best?.tokens.count ?? greedyIds.count, reachedEnd: (best?.tokens ?? greedyIds).last == cfg.eos)
     }
 }

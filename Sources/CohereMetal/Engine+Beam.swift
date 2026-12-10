@@ -8,6 +8,8 @@ extension Engine {
         public let minMargin: Float
         public let didBeam: Bool
         public let timing: Timing
+        /// The tokens decoded for `text`, counted like `Timing.tokens`: the end token included when the decode reached it.
+        public let tokens: Int
     }
 
     final class BeamState {
@@ -75,11 +77,13 @@ extension Engine {
         var texts: [String] = [], greedyTexts: [String] = []
         var minMargin: Float = 1e9, anyBeam = false
         var totalTiming = Timing()
+        var tokens = 0
         for chunk in chunks {
             guard Engine.peakAmplitude(chunk) >= Engine.silencePeakThreshold else { continue }
             let r = try transcribeChunkBeam(chunk, mode: mode, language: language,
                                             beamWidth: beamWidth, marginTau: marginTau, lengthAlpha: lengthAlpha)
             totalTiming.add(r.timing)
+            tokens += r.tokens
             if !r.text.isEmpty { texts.append(r.text) }
             if !r.greedyText.isEmpty { greedyTexts.append(r.greedyText) }
             if r.minMargin < minMargin { minMargin = r.minMargin }
@@ -87,7 +91,7 @@ extension Engine {
         }
         let sep = Engine.separator(language)
         return BeamResult(text: texts.joined(separator: sep), greedyText: greedyTexts.joined(separator: sep),
-                          minMargin: minMargin, didBeam: anyBeam, timing: totalTiming)
+                          minMargin: minMargin, didBeam: anyBeam, timing: totalTiming, tokens: tokens)
     }
 
     private func encodeGreedyMarginSteps(_ pass: Pass, bs: BeamState, count: Int, S: Int, firstRows: Int) {
@@ -260,7 +264,7 @@ extension Engine {
                                      beamWidth: Int, marginTau: Float, lengthAlpha: Double) throws -> BeamResult {
         var timing = Timing()
         let (T, T1, T2, T3) = frames(audio.count)
-        guard T >= 2 else { return BeamResult(text: "", greedyText: "", minMargin: 1e9, didBeam: false, timing: timing) }
+        guard T >= 2 else { return BeamResult(text: "", greedyText: "", minMargin: 1e9, didBeam: false, timing: timing, tokens: 0) }
         guard let prompt = cfg.prompts[language]?[mode.rawValue] else { throw EngineError.badModel("unsupported lang \(language)") }
         let bs = beamState!
         let B = min(max(beamWidth, 1), BeamState.maxBeams)
@@ -315,7 +319,8 @@ extension Engine {
 
         if minMargin >= marginTau || B <= 1 {
             timing.decoder = Date().timeIntervalSince(t1) - timing.encoder
-            return BeamResult(text: greedyText, greedyText: greedyText, minMargin: minMargin, didBeam: false, timing: timing)
+            return BeamResult(text: greedyText, greedyText: greedyText, minMargin: minMargin, didBeam: false, timing: timing,
+                              tokens: greedyIds.count)
         }
 
         // Uncertain word detected -> Beam-B search directly over already-computed crossKV!
@@ -427,6 +432,7 @@ extension Engine {
         let best = finished.max { normScore($0) < normScore($1) }
         let winner = best.map { detok.decode($0.tokens) } ?? greedyText
         timing.decoder = Date().timeIntervalSince(t1) - timing.encoder
-        return BeamResult(text: winner, greedyText: greedyText, minMargin: minMargin, didBeam: true, timing: timing)
+        return BeamResult(text: winner, greedyText: greedyText, minMargin: minMargin, didBeam: true, timing: timing,
+                          tokens: best?.tokens.count ?? greedyIds.count)
     }
 }

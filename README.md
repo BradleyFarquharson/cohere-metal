@@ -54,21 +54,23 @@ The first run after a build takes a few seconds longer while macOS compiles the 
 
 ### Use the 2.15B model instead of Nano
 
-The same GPU engine also runs [Cohere Transcribe 2.0 (2.15B)](https://huggingface.co/CohereLabs/cohere-transcribe-2.0). Nano remains the default. To export the larger checkpoint and select it for one run:
+The same GPU engine also runs [Cohere Transcribe 2.0 (2.15B)](https://huggingface.co/CohereLabs/cohere-transcribe-2.0). Nano remains the default. To export the larger checkpoint at 8 bits and select it for one run:
 
 ```bash
-.venv/bin/python tools/export.py --model-dir CohereLabs/cohere-transcribe-2.0
-COHERE_METAL_DIR="$HOME/.cache/cohere-metal/full" .build/release/cohere-metal transcribe recording.m4a
+.venv/bin/python tools/export.py --model-dir CohereLabs/cohere-transcribe-2.0 \
+    --encoder-quant q8 --decoder-quant q4 --out "$HOME/.cache/cohere-metal/full-q8q4"
+COHERE_METAL_DIR="$HOME/.cache/cohere-metal/full-q8q4" .build/release/cohere-metal transcribe recording.m4a
 ```
 
-In Swift, pass the exported directory to `Engine(folder:)`. The default fp16 text weights occupy one 4.27 GB Metal buffer (just under 4 GiB). Word timestamps, forced alignment, the Neural Engine encoder and the separate 200 MB compact model are Nano-only. The other tables on this page describe Nano.
+In Swift, pass the exported directory to `Engine(folder:)`. The 8-bit version stores the encoder at 8 bits and the decoder at 4. It is as accurate as the fp16 one, is at least as fast on most clips, and uses half the GPU memory, so there is little reason to export fp16 (leave out the two `--…-quant` options, and it goes to `~/.cache/cohere-metal/full`). Word timestamps, forced alignment, the Neural Engine encoder and the separate 200 MB compact model are Nano-only. The other tables on this page describe Nano.
 
-On the same M5 Pro, scored the same way, the 2.15B model makes fewer errors and runs about 3x slower than Nano:
+On the same M5 Pro, scored the same way and timed in one sitting, the 2.15B model makes fewer errors and runs about 3x slower than Nano:
 
 | | Model file | GPU memory | test-clean WER | test-other WER | test-clean speed | 87 s recording |
 |---|---|---|---|---|---|---|
-| Nano | 913 MB | 1,042 MB | 1.82% | 3.45% | 397x | about 165 ms |
-| 2.15B | 4.27 GB | 4,284 MB | 1.55% | 2.73% | 120x | 489 ms |
+| Nano | 913 MB | 1,042 MB | 1.82% | 3.45% | 421x | 161 ms |
+| **2.15B, 8-bit** | **2.15 GB** | **2,182 MB** | **1.54%** | **2.73%** | **152x** | **478 ms** |
+| 2.15B, fp16 | 4.27 GB | 4,284 MB | 1.55% | 2.73% | 133x | 491 ms |
 
 ## Smaller models
 

@@ -154,6 +154,23 @@ let result = try await transcriber.transcribe(samples, language: "en")
 await transcriber.stopKeepingWarm()
 ```
 
+## Run it as a local server
+
+`cohere-metal serve` loads the model once and keeps it on the GPU, so other programs on the Mac can send it audio over HTTP without paying the load time on every clip. It has no dependencies beyond the CLI itself.
+
+```bash
+.build/release/cohere-metal serve --port 8080 --language auto
+curl -s http://127.0.0.1:8080/health
+curl -s -X POST http://127.0.0.1:8080/v1/audio/transcriptions -F file=@recording.m4a
+curl -s -X POST http://127.0.0.1:8080/v1/audio/transcriptions -F file=@recording.m4a -F language=de -F timestamps=true
+curl -s -X POST http://127.0.0.1:8080/v1/audio/align -F file=@clip.wav -F text="Known transcript."
+```
+
+- **Endpoints.** `GET /health` names the model, chip and GPU profile. `POST /v1/warmup` wakes the GPU clocks after idle (see "Latency after idle"). `POST /v1/audio/transcriptions` takes a multipart `file` plus optional `language`, `mode` (`clean` or `verbatim`) and `timestamps`; it answers with `text`, `timing_ms`, and `words` when asked. `POST /v1/audio/align` takes a `file` and its `text`.
+- **Audio.** Anything macOS can decode, sent as a multipart file or as the raw request body. Raw 16 kHz mono PCM, as signed 16-bit little-endian samples, works with `Content-Type: audio/pcm`, up to 64 MiB per request (about 35 minutes of 16 kHz mono WAV).
+- **Errors.** A failed request answers `{"error": ...}` with a status that says whose fault it was: `400` for a malformed request or audio that can't be decoded, `422` when the engine works but can't do the job as asked (a language the bundle wasn't exported with, word times from the 2.15B model, a clip too long to align), and `500` when the engine or GPU failed.
+- **Scope.** It listens on 127.0.0.1 by default and handles one request at a time, the same as one `Engine`. It has no authentication, so only bind it to another address on a network you trust.
+
 ## Word timestamps
 
 The model times every word itself, at 10 ms resolution, with two small heads on the encoder: a CTC head that finds each word, and a boundary head that places its start and end. They read the same encoder pass that transcribes, so there's no second model and no second pass.
@@ -246,7 +263,7 @@ One row of the CTC head that times words (`aux_ctc.heads.8`, the row for the Gre
 ```
 Sources/CohereMetal/    the engine: Engine.swift (the passes), Kernels.metal (every GPU kernel), Model.swift (weights);
                         word timestamps in AlignmentHeads.swift + Alignment.metal (GPU) and WordTimes.swift (CPU)
-Sources/cohere-metal/   the CLI
+Sources/cohere-metal/   the CLI; Server.swift is `cohere-metal serve`
 tools/export.py         Hugging Face model -> weights.bin + index.json + vocab.json + alignment.json
 tools/reference.py      fp32 PyTorch reference over the exported weights
 tools/export_coreml.py  the optional Neural Engine encoder -> encoder.mlmodelc (see "The Neural Engine encoder")

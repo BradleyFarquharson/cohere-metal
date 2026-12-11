@@ -719,7 +719,7 @@ public final class CompactEngine {
         let st = state.contents().assumingMemoryBound(to: Int32.self)
 
         // 5. Pipelined packed NF3/NF4 decoder steps!
-        let maxSteps = maxLen - prompt.count
+        let maxSteps = min(maxLen - prompt.count, Engine.tokenCap(encoderFrames: T3))
         initIndirect()
         var encodedSteps = 0
         var inflight: [MTLCommandBuffer] = [cb]

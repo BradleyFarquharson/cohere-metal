@@ -519,6 +519,11 @@ public final class Engine {
 
     static let silencePeakThreshold: Float = 1e-3  // -60 dBFS
     private static let minRecoverySplitSamples = 4 * 16000
+
+    /// The most tokens a chunk's text can have: 25 a second (two per 80 ms encoder frame), several times faster than
+    /// speech, and a few more for very short chunks. A decoder that gets there has lost the audio.
+    static func tokenCap(encoderFrames: Int) -> Int { 2 * encoderFrames + 16 }
+
     private static let maxRecoveryDepth = 2
 
     static func peakAmplitude(_ samples: ArraySlice<Float>) -> Float {
@@ -747,7 +752,7 @@ public final class Engine {
 
         // Decoder steps (the first feeds the whole prompt, each later one a token), pipelined in 8-step chunks so the
         // GPU stays fed with zero bubbles while reducing CB overhead and checking unified-memory `st[1]` between chunks.
-        let maxSteps = maxLen - prompt.count
+        let maxSteps = min(maxLen - prompt.count, Engine.tokenCap(encoderFrames: T3))
         initIndirectArgs(idle: false)
         var encodedSteps = 0
         var inflight: [MTLCommandBuffer] = [cb]

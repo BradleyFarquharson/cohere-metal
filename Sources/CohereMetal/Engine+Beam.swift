@@ -316,7 +316,7 @@ extension Engine {
         pass.end()
         cb.commit()
 
-        let maxSteps = maxLen - prompt.count
+        let maxSteps = min(maxLen - prompt.count, Engine.tokenCap(encoderFrames: T3))
         initIndirectArgs(idle: false)
         var encodedSteps = 0
         var inflight: [MTLCommandBuffer] = [cb]

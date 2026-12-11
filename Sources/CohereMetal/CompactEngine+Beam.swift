@@ -252,7 +252,7 @@ extension CompactEngine {
         let mPtr = bs.marginsBuf.contents().assumingMemoryBound(to: Float.self)
         for i in 0..<maxLen { mPtr[i] = 1e9 }
 
-        let maxSteps = maxLen - prompt.count
+        let maxSteps = min(maxLen - prompt.count, Engine.tokenCap(encoderFrames: T3))
         initIndirect()
         var encodedSteps = 0
         var inflight: [MTLCommandBuffer] = [cb]

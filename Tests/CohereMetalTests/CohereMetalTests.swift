@@ -30,6 +30,12 @@ final class CohereMetalTests: XCTestCase {
         XCTAssertTrue(Engine.hasLoop("in the morning in the morning in the morning in the morning in the morning"))
     }
 
+    func testTokenCapLeavesRoomForFastSpeech() {
+        // 80 ms per encoder frame: a second is 13 frames, the longest clip about 440
+        XCTAssertGreaterThanOrEqual(Engine.tokenCap(encoderFrames: 1), 16)
+        XCTAssertEqual(Engine.tokenCap(encoderFrames: 125), 266)  // 10 s: 25 tokens a second and 16 more
+    }
+
     func testPeakAmplitudeAndSilenceThreshold() {
         let silent = [Float](repeating: 0, count: 1600)
         XCTAssertEqual(Engine.peakAmplitude(silent[...]), 0)

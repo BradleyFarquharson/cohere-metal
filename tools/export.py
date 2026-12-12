@@ -7,7 +7,7 @@ Downloads the model from Hugging Face on first use (cached in ~/.cache/huggingfa
                 so the engine can map the file straight into GPU buffers
   index.json    name -> {offset, shape, dtype}, plus the config values the engine needs
   vocab.json    id -> piece, and the ids of special tokens, for the detokenizer
-  alignment.json  (Nano only) the word timestamp head's vocabulary (its own BPE tokenizer, alignment_tokenizer/ on the Hub)
+  alignment.json  the word timestamp head's vocabulary (its own BPE tokenizer, alignment_tokenizer/ on the Hub)
 
 What changes on the way (all exact up to rounding, checked by reference.py):
   - the conv module's BatchNorm folds into the depthwise convolution before it;
@@ -81,6 +81,23 @@ def quantize_q4(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return packed, sm
 
 
+def should_export_alignment(
+    bundle: str,
+    encoder_quant: str,
+    decoder_quant: str,
+    skip_alignment: bool = False,
+    include_alignment: bool = False,
+) -> bool:
+    """Whether to include the word timestamp and boundary heads in the exported bundle."""
+    if skip_alignment:
+        return False
+    if include_alignment:
+        return True
+    # Default fp16+fp16 2.15B is 4.27 GB (just under 4 GiB), so omit alignment heads unless quantized
+    # (where the bundle stays well below 4 GiB) or explicitly requested with --include-alignment.
+    return bundle == "nano" or encoder_quant != "fp16" or decoder_quant != "fp16"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model-dir", default=MODEL_ID, help="HF repo id or local snapshot directory")
@@ -90,8 +107,11 @@ def main() -> None:
                         help="Encoder Conformer linear weight format (fp16 default, q8 uses native Metal 4 int8 matmul2d)")
     parser.add_argument("--decoder-quant", choices=("fp16", "q4", "q8", "mixed"), default="fp16",
                         help="Decoder weight format (fp16 quantizes at load; q4/q8/mixed pre-pack zero-copy in weights.bin)")
-    parser.add_argument("--skip-alignment", action="store_true",
-                        help="Omit word timestamp heads to shrink bundle size for dictation-only use")
+    align_group = parser.add_mutually_exclusive_group()
+    align_group.add_argument("--skip-alignment", action="store_true",
+                             help="Omit word timestamp heads to shrink bundle size for dictation-only use")
+    align_group.add_argument("--include-alignment", action="store_true",
+                             help="Include word timestamp heads even for fp16+fp16 2.15B (exceeds 4 GiB; requires >4 GiB Metal buffers)")
     args = parser.parse_args()
 
     from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
@@ -236,13 +256,17 @@ def main() -> None:
     align_cfg = None
     align_bpe = None
     blank_id = None
-    # The 2.15B text bundle omits the Nano-only timestamp heads and fits in a 4 GiB Metal buffer.
-    has_align = (bundle == "nano" and not args.skip_alignment
-                 and getattr(model.config, "alignment_head_config", None) is not None and hasattr(model, "alignment_head"))
+    # Default fp16+fp16 2.15B omits alignment heads to stay under 4 GiB; quantized 2.15B (~2.2 GB with q8 encoder)
+    # and explicit --include-alignment exports include them alongside Nano.
+    has_align = (
+        should_export_alignment(bundle, args.encoder_quant, args.decoder_quant, args.skip_alignment, args.include_alignment)
+        and getattr(model.config, "alignment_head_config", None) is not None
+        and hasattr(model, "alignment_head")
+    )
     if has_align:
         head_cfg = model.config.alignment_head_config
         a = "alignment_head."
-        ctc = sd[a + f"word_timestamp_head.{head_cfg.word_timestamp_layer}.weight"]  # [classes, 768, 1]
+        ctc = sd[a + f"word_timestamp_head.{head_cfg.word_timestamp_layer}.weight"]  # [classes, encoder_dim, 1]
         # the word timestamp head's classes are the alignment tokenizer's ids; its word-start marker alone is the blank
         align_tok = processor.alignment_tokenizer
         blank_id = align_tok.convert_tokens_to_ids(processor.word_start_token)
@@ -254,7 +278,7 @@ def main() -> None:
         put("align.ctc.w", ctc[:, :, 0])
         put("align.ctc.b", sd[a + f"word_timestamp_head.{head_cfg.word_timestamp_layer}.bias"], "f32")
         p = a + "projector."
-        put("align.proj.enc.w", sd[p + "encoder_projection.weight"])  # [256, 768]
+        put("align.proj.enc.w", sd[p + "encoder_projection.weight"])  # [256, encoder_dim]
         put("align.proj.enc.b", sd[p + "encoder_projection.bias"], "f32")
         put("align.proj.sub", sd[p + "subframe_embeddings"], "f32")  # [8, 256]
         mel = sd[p + "mel_projection.weight"]  # [256, 128 mel bins, 5 taps] -> [256, tap * 128 + bin]

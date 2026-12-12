@@ -1038,6 +1038,71 @@ template [[host_name("gemv_q4_l16_r1_rows")]] kernel void gemv_q4<1, 8, 16>(devi
 template [[host_name("gemv_q4_l8_r1_rows")]] kernel void gemv_q4<1, 8, 8>(device const uint4 *, device const void *,
     device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, threadgroup float *, uint, uint, uint, uint);
 
+// Fused 4-split cross-attention softmax reduction + Q4 M=1 residual GEMV for cross.o (K = 1024, G = 32).
+// Reduces 4 partial (half[128], float2(m, l)) splits per head into threadgroup xs4/xsum_tg,
+// then computes 8 output rows per threadgroup (1 row per simdgroup, 128 TGs for N = 1024).
+kernel void gemv_q4_reduce4(device const uint4 *W [[buffer(0)]],
+                            device const half *partials [[buffer(1)]],
+                            device const half2 *sm [[buffer(2)]],
+                            device float *out [[buffer(3)]],
+                            constant GemvParams &p [[buffer(4)]],
+                            device const DecState *st [[buffer(5)]],
+                            device const float2 *ml [[buffer(6)]],
+                            uint tg [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]])
+{
+    if (skip_step(st)) return;
+    threadgroup half4 xs4[8 * 33];
+    threadgroup float xsum_tg[32];
+    threadgroup float alpha[32];
+
+    if (sg == 0) {
+        const uint h = lane >> 2;
+        const uint sp = lane & 3;
+        const float2 mlv = ml[h * 4 + sp];
+        float m_max = (mlv.y > 0.0f) ? mlv.x : -1e30f;
+        m_max = max(m_max, simd_shuffle_xor(m_max, 1));
+        m_max = max(m_max, simd_shuffle_xor(m_max, 2));
+        const float w = (mlv.y > 0.0f) ? exp2(mlv.x - m_max) * mlv.y : 0.0f;
+        float l_tot = w;
+        l_tot += simd_shuffle_xor(l_tot, 1);
+        l_tot += simd_shuffle_xor(l_tot, 2);
+        alpha[lane] = (l_tot > 0.0f) ? (w / l_tot) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 8 simdgroups -> 1 simdgroup per head (h = sg), 32 lanes x 4 dims = 128 dims per head.
+    const uint h = sg;
+    const uint d4 = lane * 4;
+    const uint g_idx = h * 4 + (lane >> 3);
+    float4 acc = 0.0f;
+    _Pragma("unroll")
+    for (uint sp = 0; sp < 4; ++sp) {
+        acc = fma(alpha[h * 4 + sp], float4(*(device const half4 *)(partials + (h * 4 + sp) * 128 + d4)), acc);
+    }
+    float xsum4 = (acc.x + acc.y) + (acc.z + acc.w);
+    xsum4 += simd_shuffle_xor(xsum4, 4);
+    xsum4 += simd_shuffle_xor(xsum4, 2);
+    xsum4 += simd_shuffle_xor(xsum4, 1);
+    if ((lane & 7) == 0) xsum_tg[g_idx] = xsum4;
+    if (lane & 4) acc *= 0.0625f;
+    xs4[(lane & 7) * 33 + g_idx] = half4(acc);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int row = int(tg * 8 + sg);
+    if (row >= p.N) return;
+    const int idx = row * 32 + int(lane);
+    const uint4 wg = W[idx];
+    const float2 m = float2(sm[idx]);
+    half4 xh[8];
+    _Pragma("unroll")
+    for (int i = 0; i < 8; ++i) xh[i] = xs4[i * 33 + lane];
+    const float a = m.x * q4_dot_half4(wg, xh) + m.y * xsum_tg[lane];
+    const float res = simd_sum(a);
+    if (lane == 0) out[row] += p.scale * res;
+}
+
 // 4-bit quantisation of fp16 rows in groups of 32 (layout as gemv_q4 reads it), with each group's scale and offset from
 // its range. Run once at load; one thread per group.
 kernel void quantize_rows_q4(device const half *W [[buffer(0)]],
@@ -1934,6 +1999,100 @@ kernel void dec_cross_attn_t(device const half *qin [[buffer(0)]],
 template [[host_name("dec_self_attn")]] kernel void dec_self_attn_t<4>(device const half *, device const half *, device const half *, device half *, device const DecState *, constant int &, uint2, uint, uint, uint);
 template [[host_name("dec_self_attn_one")]] kernel void dec_self_attn_one_t<8>(device const half *, device const float *, device const float *, device const float2 *, device half *, device half *, device const DecState *, constant float &, device half *, uint, uint, uint, uint);
 template [[host_name("dec_cross_attn")]] kernel void dec_cross_attn_t<8>(device const half *, device const float *, device const half *, device half *, device const DecState *, constant int &, constant float &, constant int &, uint2, uint, uint, uint);
+
+// 4-way Split-K single-token cross-attention (grid 32 = 8 heads x 4 splits, 4 simdgroups = 128 threads/TG).
+// Saturates wide Apple Silicon GPUs on long clips (S >= 256) and feeds partial (half[128], float2(m, l))
+// directly into gemv_q4_reduce4.
+template <int SPLITS, int NSG>
+kernel void dec_cross_attn_split_t(device const half *qin [[buffer(0)]],
+                                   device const float *qw [[buffer(1)]],
+                                   device const half *kv [[buffer(2)]],
+                                   device half *out [[buffer(3)]],
+                                   device const DecState *st [[buffer(4)]],
+                                   constant int &S [[buffer(5)]],
+                                   constant float &eps [[buffer(6)]],
+                                   constant int &maxT3 [[buffer(7)]],
+                                   device float2 *outML [[buffer(8)]],
+                                   uint tg [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]],
+                                   uint sg [[simdgroup_index_in_threadgroup]])
+{
+    if (st->done) return;
+    constexpr int HD = 128;
+    const int h = int(tg) / SPLITS;
+    const int sp = int(tg) % SPLITS;
+    const int kBegin = (S * sp) / SPLITS;
+    const int kEnd = (S * (sp + 1)) / SPLITS;
+    const int nkeys = kEnd - kBegin;
+    device half *outO = out + (h * SPLITS + sp) * HD;
+    if (nkeys <= 0) {
+        if (tid == 0) outML[h * SPLITS + sp] = float2(-1e30f, 0.0f);
+        if (tid < HD) outO[tid] = half(0.0f);
+        return;
+    }
+
+    threadgroup float4 q4[32];
+    threadgroup float red[NSG * (HD + 2)];
+    if (sg == 0) {
+        const float4 xv = float4(*(device const half4 *)(qin + h * HD + lane * 4));
+        const float r = rsqrt(simd_sum(dot(xv, xv)) / HD + eps) * ATTN_SCALE_LOG2;
+        q4[lane] = xv * r * *(device const float4 *)(qw + lane * 4);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float4 qv = q4[lane];
+    // Matches `cross_kv_norm_transpose` / `attend_dec_kv`: interleaved [K(128), V(128)] per frame (256 half = 64 half4).
+    device const half4 *KV = (device const half4 *)(kv + (size_t(h) * maxT3 + size_t(kBegin)) * 256);
+    float m = -1e30f, l = 0;
+    float4 o = 0;
+    for (int j0 = int(sg) * 4; j0 < nkeys; j0 += NSG * 4) {
+        float s[4];
+        half4 v[4];
+        _Pragma("unroll")
+        for (int u = 0; u < 4; ++u) {
+            const int j = min(j0 + u, nkeys - 1);
+            device const half4 *p = KV + size_t(j) * 64 + lane;
+            s[u] = dot(float4(p[0]), qv);
+            v[u] = p[32];
+        }
+        _Pragma("unroll")
+        for (int u = 0; u < 4; ++u) s[u] = j0 + u < nkeys ? simd_sum(s[u]) : -1e30f;
+        const float mn = max(m, max(max(s[0], s[1]), max(s[2], s[3])));
+        const float corr = exp2(m - mn);
+        l *= corr;
+        o *= corr;
+        _Pragma("unroll")
+        for (int u = 0; u < 4; ++u) {
+            const float pk = exp2(s[u] - mn);
+            l += pk;
+            o += pk * float4(v[u]);
+        }
+        m = mn;
+    }
+    threadgroup float *rm = red + NSG * HD, *rl = rm + NSG;
+    *(threadgroup float4 *)(red + sg * HD + lane * 4) = o;
+    if (lane == 0) { rm[sg] = m; rl[sg] = l; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        const float my_m = lane < NSG ? rm[lane] : -1e30f;
+        const float my_l = lane < NSG ? rl[lane] : 0.0f;
+        const float M = simd_max(my_m);
+        const float w = lane < NSG ? exp2(my_m - M) : 0.0f;
+        const float L = simd_sum(w * my_l);
+        if (lane == 0) outML[h * SPLITS + sp] = float2(M, L);
+        if (lane < NSG) rm[lane] = L > 0.0f ? (w / L) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < HD) {
+        float acc = 0;
+        _Pragma("unroll")
+        for (int g = 0; g < NSG; ++g) acc += rm[g] * red[g * HD + tid];
+        outO[tid] = half(acc);
+    }
+}
+
+template [[host_name("dec_cross_attn_split4")]] kernel void dec_cross_attn_split_t<4, 4>(device const half *, device const float *, device const half *, device half *, device const DecState *, constant int &, constant float &, constant int &, device float2 *, uint, uint, uint, uint);
 
 // Fused per-head RMSNorm of cross-attention K + transpose into head-first contiguous [L][2*H][maxT3][128] layout.
 // src: half [T3][L * 2 * H * 128] (from merged cross.kv.w GEMM). Grid (T3, L) x (32 * H) threads (1 simdgroup per head).

@@ -2,16 +2,30 @@ import Accelerate
 import Foundation
 import Metal
 
-/// Ultra-compact native Metal 4 engine loading pre-packed `weights.compact.bin` + `compact.json`
-/// (~133–175 MiB on disk vs 913 MB original; ~168–210 MiB total Metal GPU allocation vs 1,042 MB).
+/// Runs the smaller models that tools/build_compact.sh and tools/build_tiny.sh make: `weights.compact.bin` + `compact.json`.
+/// Encoder matrices are unpacked just before each multiply. See "Smaller models" in the README for sizes and GPU memory.
 /// Opt-in via `--compact <dir>` or `COHERE_METAL_COMPACT=<dir>`; never alters the default FP16 `Engine` path.
 public final class CompactEngine {
     public struct Entry: Decodable {
         let offset: Int
         let scales_offset: Int?
+        let book_offset: Int?  // trellis only
         let shape: [Int]
         let dtype: String
         let h32: Bool?
+
+        /// The kernels read a trellis-coded matrix without looking at its shape or offsets, so a bad file must stop here.
+        func checkTrellis(_ name: String, fileLength: Int) throws {
+            func fail(_ why: String) -> EngineError { .badModel("compact.json: \(name) \(why)") }
+            guard dtype == "tr2_g64" || dtype == "tr3_g64" else { throw fail("has an unknown format, \(dtype)") }
+            guard h32 == true else { throw fail("isn't rotated, which this version can't read") }
+            guard shape.count == 2, shape[0] > 0, shape[1] > 0, shape[1] % 64 == 0 else { throw fail("has a shape the kernels can't read") }
+            guard let scales = scales_offset, let book = book_offset else { throw fail("has no scales or codebook") }
+            let groups = shape[0] * shape[1] / 64
+            for (at, size, align) in [(offset, groups * (dtype == "tr2_g64" ? 16 : 24), 4), (scales, groups, 1), (book, 512, 2)] {
+                guard at >= 0, at % align == 0, at + size <= fileLength else { throw fail("points outside the weights file") }
+            }
+        }
     }
     private struct Manifest: Decodable {
         let format: String
@@ -27,6 +41,8 @@ public final class CompactEngine {
         let totalGroups: Int
         let deqTPG: Int  // threads per 64-weight group (1 for t158, 4 for nf/q3bp)
         let deqPipe: MTLComputePipelineState
+        let groupsPerRow: Int
+        let bookOff: Int?  // trellis only
         let opXS, opS, opM, opML, opL, opXL: GemmBucket
         func pick(_ M: Int) -> GemmBucket {
             if M <= 50 { return opXS }
@@ -37,7 +53,71 @@ public final class CompactEngine {
             return opXL
         }
     }
+    /// Unpacks a whole matrix to fp16 into `dst`.
+    func dequantize(_ mat: PackedGemmMat, into dst: MTLBuffer, at offset: Int = 0, _ e: MTLComputeCommandEncoder) {
+        var dims = SIMD2<Int32>(Int32(mat.totalGroups), Int32(mat.groupsPerRow))
+        e.setComputePipelineState(mat.deqPipe)
+        e.setBuffer(buffer, offset: mat.codesOff, index: 0)
+        e.setBuffer(buffer, offset: mat.scalesOff, index: 1)
+        e.setBuffer(dst, offset: offset, index: 2)
+        e.setBytes(&dims, length: 8, index: 3)
+        if let book = mat.bookOff {
+            e.setBuffer(buffer, offset: book, index: 4)
+        }
+        let threads = mat.totalGroups * mat.deqTPG
+        e.dispatchThreadgroups(MTLSize(width: (threads + 255) / 256, height: 1, depth: 1),
+                               threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+    }
+    /// Unpacks trellis-coded decoder matrices into the 4-bit layout `gemv_q4` reads, once at load. The decoder multiplies
+    /// by all its weights for every token, and looking each one up in the codebook took 1.6 times as long as reading 4 bits.
+    struct TrellisToQ4 {
+        private let cb: MTLCommandBuffer, encoder: MTLComputeCommandEncoder
+        private let unrotate, quantize: MTLComputePipelineState
+        private let fp16: MTLBuffer  // one matrix at a time
+
+        init(gpu: GPU, lib: MTLLibrary, largest: Int) throws {
+            unrotate = try gpu.device.makeComputePipelineState(function: lib.makeFunction(name: "hadamard32_inplace")!)
+            quantize = try gpu.pipeline("quantize_rows_q4")
+            guard let scratch = gpu.device.makeBuffer(length: largest * 2, options: .storageModePrivate) else {
+                throw EngineError.badModel("not enough GPU memory to unpack the decoder")
+            }
+            fp16 = scratch
+            cb = gpu.queue.makeCommandBuffer()!
+            encoder = cb.makeComputeCommandEncoder()!  // serial: each step waits for the one before
+        }
+
+        /// The matrix's codes from the start of the new buffer, and its scales from `scalesOff`.
+        func add(_ e: Entry, from file: MTLBuffer, unpack: MTLComputePipelineState) throws -> (buffer: MTLBuffer, scalesOff: Int) {
+            let N = e.shape[0], K = e.shape[1], n = N * K
+            guard let out = file.device.makeBuffer(length: n / 2 + n / 8, options: .storageModePrivate) else {
+                throw EngineError.badModel("not enough GPU memory to unpack the decoder")
+            }
+            let group = MTLSize(width: 256, height: 1, depth: 1)
+            var dims = SIMD2<Int32>(Int32(n / 64), Int32(K / 64)), blocks = Int32(n / 32), k = Int32(K)
+            encoder.setComputePipelineState(unpack)
+            encoder.setBuffer(file, offset: e.offset, index: 0); encoder.setBuffer(file, offset: e.scales_offset!, index: 1)
+            encoder.setBuffer(fp16, offset: 0, index: 2); encoder.setBytes(&dims, length: 8, index: 3)
+            encoder.setBuffer(file, offset: e.book_offset!, index: 4)
+            encoder.dispatchThreadgroups(MTLSize(width: (n / 16 + 255) / 256, height: 1, depth: 1), threadsPerThreadgroup: group)
+            encoder.setComputePipelineState(unrotate)
+            encoder.setBuffer(fp16, offset: 0, index: 0); encoder.setBytes(&blocks, length: 4, index: 1)
+            encoder.dispatchThreadgroups(MTLSize(width: (n / 32 + 7) / 8, height: 1, depth: 1), threadsPerThreadgroup: group)
+            encoder.setComputePipelineState(quantize)
+            encoder.setBuffer(fp16, offset: 0, index: 0); encoder.setBuffer(out, offset: 0, index: 1)
+            encoder.setBuffer(out, offset: n / 2, index: 2); encoder.setBytes(&k, length: 4, index: 3)
+            encoder.dispatchThreads(MTLSize(width: K / 32, height: N, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 8, depth: 1))
+            return (out, n / 2)
+        }
+
+        func finish() throws {
+            encoder.endEncoding()
+            cb.commit()
+            cb.waitUntilCompleted()
+            if let error = cb.error { throw error }
+        }
+    }
     struct PackedDecMat {
+        let buffer: MTLBuffer  // the model file, or an unpacked copy
         let codesOff: Int, scalesOff: Int
         let pipe: MTLComputePipelineState
         let perGroup, threads, tgBytes: Int
@@ -79,7 +159,8 @@ public final class CompactEngine {
     let melFrames, melStatsPipe, subConv0Tile, subDwTile, rmsnormH32Pipe, hadamardInplacePipe, qkNormRope96, attnEnc, dwconvSilu, crossKVNT: MTLComputePipelineState
     let decPrep, decSelfAttn, decSelfAttnOne, decCrossAttn, decEmbedPipe, decNextPipe: MTLComputePipelineState
     let melFiltersOff, melWindowOff, subConv0W, subConv0B, subDw1W, subDw1B, subDw2W, subDw2B, encOutNorm: Int
-    let subPw1, subPw2, subOut, crossKVMat: PackedGemmMat
+    let subPw1, subPw2, subOut: PackedGemmMat
+    let crossKVParts: [PackedGemmMat]
     let crossKNOff: Int
     let encLayers: [EncLayer]
     let decLayers: [DecLayer]
@@ -88,6 +169,11 @@ public final class CompactEngine {
     var beamState: CompactBeamState?
 
     public var skipEncLayers: Set<Int> = []
+
+    static func compileKernels(_ device: MTLDevice) throws -> MTLLibrary {
+        guard let url = Bundle.module.url(forResource: "Compact", withExtension: "metal") else { throw EngineError.missingKernels }
+        return try device.makeLibrary(source: String(contentsOf: url, encoding: .utf8), options: GPU.metal4Options())
+    }
 
     public init(folder: URL) throws {
         gpu = try GPU()
@@ -118,12 +204,9 @@ public final class CompactEngine {
             throw EngineError.badModel("could not wrap weights.compact.bin")
         }
         buffer = buf
+        for (name, e) in entriesMap where e.dtype.hasPrefix("tr") { try e.checkTrellis(name, fileLength: length) }
 
-        // Compile Compact.metal
-        guard let url = Bundle.module.url(forResource: "Compact", withExtension: "metal") else {
-            throw EngineError.missingKernels
-        }
-        let lib = try dev.makeLibrary(source: String(contentsOf: url, encoding: .utf8), options: GPU.metal4Options())
+        let lib = try Self.compileKernels(dev)
         compactLib = lib
 
         func cPipe(_ name: String, epi: Int32 = 0, hasBias: Bool = false, norm: Bool = false, skipInv: Bool = false) throws -> MTLComputePipelineState {
@@ -147,6 +230,8 @@ public final class CompactEngine {
         let deqNF3 = try dev.makeComputePipelineState(function: lib.makeFunction(name: "dequant_nf3_to_f16")!)
         let deqNF4 = try dev.makeComputePipelineState(function: lib.makeFunction(name: "dequant_nf4_to_f16")!)
         let deqQ3BP = try dev.makeComputePipelineState(function: lib.makeFunction(name: "dequant_q3bp_to_f16")!)
+        let deqTR2 = try dev.makeComputePipelineState(function: lib.makeFunction(name: "dequant_tr2_to_f16")!)
+        let deqTR3 = try dev.makeComputePipelineState(function: lib.makeFunction(name: "dequant_tr3_to_f16")!)
         let deqT158 = try dev.makeComputePipelineState(function: lib.makeFunction(name: "dequant_t158_to_f16")!)
         let profile = GPUProfile.detect(device: dev).profile
         let gpuRef = gpu
@@ -161,6 +246,8 @@ public final class CompactEngine {
             let deqPipe: MTLComputePipelineState
             let deqTPG: Int
             if e.dtype.hasPrefix("t158") { deqPipe = deqT158; deqTPG = 1 }
+            else if e.dtype == "tr2_g64" { deqPipe = deqTR2; deqTPG = 4 }
+            else if e.dtype == "tr3_g64" { deqPipe = deqTR3; deqTPG = 4 }
             else if e.dtype.hasPrefix("q3bp") { deqPipe = deqQ3BP; deqTPG = 4 }
             else if e.dtype.hasPrefix("nf2") { deqPipe = deqNF2; deqTPG = 4 }
             else if e.dtype.hasPrefix("nf3") { deqPipe = deqNF3; deqTPG = 4 }
@@ -175,13 +262,17 @@ public final class CompactEngine {
             let totalGroups = (e.shape[0] * e.shape[1]) / 64
             return PackedGemmMat(codesOff: e.offset, scalesOff: e.scales_offset!, biasOff: bName.map(off) ?? 0,
                                  totalGroups: totalGroups, deqTPG: deqTPG, deqPipe: deqPipe,
+                                 groupsPerRow: e.shape[1] / 64, bookOff: e.book_offset,
                                  opXS: try makeBucket(38), opS: try makeBucket(75), opM: try makeBucket(138),
                                  opML: try makeBucket(213), opL: try makeBucket(400), opXL: try makeBucket(4600))
         }
+        let decTrellis = entriesMap.filter { $0.key.hasPrefix("dec.") && $0.value.dtype.hasPrefix("tr") }.values
+        let toQ4 = decTrellis.isEmpty ? nil
+            : try TrellisToQ4(gpu: gpu, lib: lib, largest: decTrellis.map { $0.shape.reduce(1, *) }.max()!)
         func decMat(_ wName: String, role: String, epi: Int32, norm: Bool, skipInv: Bool = false, r: Int = 1, sgs: Int = 4) throws -> PackedDecMat {
             let e = entriesMap[wName]!
             let K = e.shape[1]
-            if e.dtype == "q4_g32" {
+            if e.dtype == "q4_g32" || e.dtype.hasPrefix("tr") {
                 let (lanes, qr, threads, tgCache): (Int, Int, Int, Bool) = switch role {
                 case "qkv":    (8, 1, 128, true)
                 case "selfO":  (32, 1, 64, false)
@@ -196,12 +287,16 @@ public final class CompactEngine {
                 let mp = try gpuRef.pipeline("gemv_q4_r1_rows", ints: [0: epi, 7: Int32(K / 32)], bools: [2: true, 4: norm, 5: false, 6: false])
                 let tgBytes = tgCache ? (16 * (K / 32 + 1) + K / 32 + 8) * 4 : 16
                 let perGroup = (threads / 32) * (32 / lanes) * qr
-                return PackedDecMat(codesOff: e.offset, scalesOff: e.scales_offset!, pipe: p, perGroup: perGroup,
+                let (src, codesOff, scalesOff) = try e.dtype == "q4_g32" ? (buf, e.offset, e.scales_offset!) : {
+                    let q = try toQ4!.add(e, from: buf, unpack: e.dtype == "tr2_g64" ? deqTR2 : deqTR3)
+                    return (q.buffer, 0, q.scalesOff)
+                }()
+                return PackedDecMat(buffer: src, codesOff: codesOff, scalesOff: scalesOff, pipe: p, perGroup: perGroup,
                                     threads: threads, tgBytes: tgBytes, multiPipe: mp, multiPerGroup: 8, multiThreads: 256)
             }
             let b = bitsOf(e.dtype)
             let p = try cPipe("gemv_nf\(b)_r\(r)_s\(sgs)", epi: epi, hasBias: false, norm: norm, skipInv: skipInv)
-            return PackedDecMat(codesOff: e.offset, scalesOff: e.scales_offset!, pipe: p, perGroup: sgs * 2 * r,
+            return PackedDecMat(buffer: buf, codesOff: e.offset, scalesOff: e.scales_offset!, pipe: p, perGroup: sgs * 2 * r,
                                 threads: sgs * 32, tgBytes: max(K * 2, 16), multiPipe: p, multiPerGroup: sgs * 2 * r, multiThreads: sgs * 32)
         }
 
@@ -316,7 +411,7 @@ public final class CompactEngine {
         subConv0Tile = try dev.makeComputePipelineState(function: compactLib.makeFunction(name: "sub_conv0_tile")!)
         subDwTile = try dev.makeComputePipelineState(function: compactLib.makeFunction(name: "sub_dw_tile")!)
         let embDtype = entriesMap["dec.embed"]?.dtype ?? "nf4_g64"
-        let embSfx = embDtype == "q4_g32" ? "q4" : (embDtype.hasPrefix("nf3") ? "nf3" : "nf4")
+        let embSfx = embDtype.hasPrefix("nf") ? String(embDtype.prefix(3)) : "q4"
         decEmbedPipe = try dev.makeComputePipelineState(function: compactLib.makeFunction(name: "dec_embed_\(embSfx)")!)
         decNextPipe = try dev.makeComputePipelineState(function: compactLib.makeFunction(name: "dec_next_\(embSfx)")!)
 
@@ -326,7 +421,9 @@ public final class CompactEngine {
         subPw1 = try gemmMat("sub.pw1.w", "sub.pw1.b", N: 256, K: 256, epi: 3) // silu
         subPw2 = try gemmMat("sub.pw2.w", "sub.pw2.b", N: 256, K: 256, epi: 3)
         subOut = try gemmMat("sub.out.w", "sub.out.b", N: D, K: 4096, epi: 5) // float
-        crossKVMat = try gemmMat("dec.cross.kv.all.w", nil, N: L * 2 * DD, K: D, epi: 0) // store
+        crossKVParts = entriesMap["dec.cross.kv.all.w"] != nil
+            ? [try gemmMat("dec.cross.kv.all.w", nil, N: L * 2 * DD, K: D, epi: 0)]
+            : try (0..<L).map { try gemmMat("dec.\($0).cross.kv.w", nil, N: L * 2 * DD, K: D, epi: 0) }
         crossKNOff = off("dec.cross.kn.all")
 
         encLayers = try (0..<cfg.encoder.layers).map { i in
@@ -368,6 +465,7 @@ public final class CompactEngine {
         }
         decHead = try decMat("dec.embed", role: "head", epi: 6, norm: true, skipInv: true, r: 4, sgs: 8)
         decFinalNorm = off("dec.norm")
+        try toQ4?.finish()
     }
 
     public func transcribe(_ audio: [Float], mode: Engine.Mode = .clean, language: String = "en") throws -> (text: String, timing: Engine.Timing) {
@@ -397,17 +495,8 @@ public final class CompactEngine {
     }
 
     private func gemmNF(_ pass: Pass, _ mat: PackedGemmMat, x: (MTLBuffer, Int), out: (MTLBuffer, Int), M: Int, N: Int, K: Int, scale: Float = 1) {
-        // 1. Fast LUT-free 0x48004800 SLC-Resident Micro-Dequant into reusable 12 MiB FP16 scratch buffer
-        var nGroups = Int32(mat.totalGroups)
-        let ed = pass.begin("dequant")
-        ed.setComputePipelineState(mat.deqPipe)
-        ed.setBuffer(buffer, offset: mat.codesOff, index: 0)
-        ed.setBuffer(buffer, offset: mat.scalesOff, index: 1)
-        ed.setBuffer(deqW, offset: 0, index: 2)
-        ed.setBytes(&nGroups, length: 4, index: 3)
-        let nThreads = mat.totalGroups * mat.deqTPG
-        ed.dispatchThreadgroups(MTLSize(width: (nThreads + 255) / 256, height: 1, depth: 1),
-                                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        // 1. Unpack into the reusable 12 MiB fp16 scratch buffer
+        dequantize(mat, into: deqW, pass.begin("dequant"))
 
         // 2. Peak-throughput Metal 4 dynamic_extent matmul2d straight from SLC!
         let op = mat.pick(M)
@@ -438,9 +527,9 @@ public final class CompactEngine {
         let multi = rows > 1
         let e = pass.begin("gemv_dec")
         e.setComputePipelineState(multi ? mat.multiPipe : mat.pipe)
-        e.setBuffer(buffer, offset: mat.codesOff, index: 0)
+        e.setBuffer(mat.buffer, offset: mat.codesOff, index: 0)
         e.setBuffer(x, offset: xOff, index: 1)
-        e.setBuffer(buffer, offset: mat.scalesOff, index: 2)
+        e.setBuffer(mat.buffer, offset: mat.scalesOff, index: 2)
         e.setBuffer(out, offset: 0, index: 3)
         var params = (Int32(N), Int32(K), Int32(rows), Float(1), Float(cfg.decoder.eps))
         e.setBytes(&params, length: 20, index: 4)
@@ -553,16 +642,13 @@ public final class CompactEngine {
         pass.end()
         let ce = cb.makeComputeCommandEncoder(dispatchType: .concurrent)!
         @inline(__always) func barrier(_ res: [MTLResource]) { ce.memoryBarrier(resources: res) }
-        func encodeDeq(_ mat: PackedGemmMat, into dst: MTLBuffer) {
-            var nGroups = Int32(mat.totalGroups)
-            ce.setComputePipelineState(mat.deqPipe)
-            ce.setBuffer(buffer, offset: mat.codesOff, index: 0)
-            ce.setBuffer(buffer, offset: mat.scalesOff, index: 1)
-            ce.setBuffer(dst, offset: 0, index: 2)
-            ce.setBytes(&nGroups, length: 4, index: 3)
-            let nThreads = mat.totalGroups * mat.deqTPG
-            ce.dispatchThreadgroups(MTLSize(width: (nThreads + 255) / 256, height: 1, depth: 1),
-                                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        func encodeDeq(_ mat: PackedGemmMat, into dst: MTLBuffer) { dequantize(mat, into: dst, ce) }
+        func encodeDeqCrossKV() {  // the layers' matrices go one after another, to be multiplied as one
+            var at = 0
+            for part in crossKVParts {
+                dequantize(part, into: deqW, at: at, ce)
+                at += part.totalGroups * 128
+            }
         }
         func encodeGemmOnly(_ mat: PackedGemmMat, wBuf: MTLBuffer, x xin: (MTLBuffer, Int), out: (MTLBuffer, Int),
                             M: Int, N: Int, K: Int, scale: Float = 1) {
@@ -599,7 +685,7 @@ public final class CompactEngine {
             rmsH32C(x, first.normFF1, xn)
             barrier([deqW, xn])
         } else {
-            encodeDeq(crossKVMat, into: deqW)
+            encodeDeqCrossKV()
         }
         for (idx, l) in activeLayers.enumerated() {
             // FF1 gate-up (deqW) || prefetch FF1 down (deqW1) across BOTH ff1Gu AND h32Inplace(h)!
@@ -678,7 +764,7 @@ public final class CompactEngine {
                 rmsH32C(x, activeLayers[idx + 1].normFF1, xn)
                 barrier([xn, deqW])
             } else {
-                encodeDeq(crossKVMat, into: deqW)
+                encodeDeqCrossKV()
                 barrier([x])
             }
         }
@@ -686,7 +772,7 @@ public final class CompactEngine {
         rmsH32C(x, encOutNorm, enc)
         var pRows = Int32(prompt.count)
         ce.setComputePipelineState(decEmbedPipe)
-        ce.setBuffer(buffer, offset: decHead.codesOff, index: 0); ce.setBuffer(buffer, offset: decHead.scalesOff, index: 1)
+        ce.setBuffer(decHead.buffer, offset: decHead.codesOff, index: 0); ce.setBuffer(decHead.buffer, offset: decHead.scalesOff, index: 1)
         ce.setBuffer(tokens, offset: 0, index: 2); ce.setBuffer(xd, offset: 0, index: 3)
         ce.setBuffer(state, offset: 0, index: 4); ce.setBytes(&pRows, length: 4, index: 5)
         ce.dispatchThreadgroups(MTLSize(width: prompt.count, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
@@ -694,7 +780,7 @@ public final class CompactEngine {
 
         // 4. CrossKV (deqW already pre-dequantized!)
         let dc = cfg.decoder, DD = dc.dim
-        encodeGemmOnly(crossKVMat, wBuf: deqW, x: (enc, 0), out: (sub0, 0), M: T3, N: dc.layers * 2 * DD, K: D)
+        encodeGemmOnly(crossKVParts[0], wBuf: deqW, x: (enc, 0), out: (sub0, 0), M: T3, N: dc.layers * 2 * DD, K: D)
         barrier([sub0])
         ce.setComputePipelineState(crossKVNT)
         ce.setBuffer(sub0, offset: 0, index: 0); ce.setBuffer(buffer, offset: crossKNOff, index: 1); ce.setBuffer(crossKV, offset: 0, index: 2)
@@ -784,7 +870,7 @@ public final class CompactEngine {
                 en.setComputePipelineState(decNextPipe)
                 en.setBuffer(logits, offset: 0, index: 0); en.setBuffer(tokens, offset: 0, index: 1)
                 en.setBuffer(state, offset: 0, index: 2); en.setBytes(&numHeadPairs, length: 4, index: 3)
-                en.setBuffer(buffer, offset: decHead.codesOff, index: 4); en.setBuffer(buffer, offset: decHead.scalesOff, index: 5)
+                en.setBuffer(decHead.buffer, offset: decHead.codesOff, index: 4); en.setBuffer(decHead.buffer, offset: decHead.scalesOff, index: 5)
                 en.setBuffer(xd, offset: 0, index: 6); en.setBuffer(indirectArgs, offset: 0, index: 7); en.setBytes(&numIndirect, length: 4, index: 8)
                 if rows == 1 {
                     en.dispatchThreadgroups(indirectBuffer: indirectArgs, indirectBufferOffset: 9 * 12, threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))

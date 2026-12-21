@@ -22,7 +22,7 @@ final class CompactBeamState {
         let pipe = try gpu.pipeline("gemv_q4_r2", ints: [0: Engine.Epi.float.rawValue, 7: Int32(K / 32)],
                                     bools: [2: true, 4: true, 5: true, 6: false])
         let tgBytes = (16 * (K / 32 + 1) + K / 32 + 8) * 4
-        headFloat = CompactEngine.PackedDecMat(codesOff: engine.decHead.codesOff, scalesOff: engine.decHead.scalesOff,
+        headFloat = CompactEngine.PackedDecMat(buffer: engine.decHead.buffer, codesOff: engine.decHead.codesOff, scalesOff: engine.decHead.scalesOff,
                                                pipe: pipe, perGroup: 16, threads: 256, tgBytes: tgBytes,
                                                multiPipe: engine.decHead.multiPipe, multiPerGroup: 8, multiThreads: 256)
         decNextMarginQ4 = try gpu.device.makeComputePipelineState(function: engine.compactLib.makeFunction(name: "dec_next_margin_q4")!)
@@ -45,8 +45,9 @@ final class CompactBeamState {
 extension CompactEngine {
     /// Builds the beam search's pipelines and buffers, which the first `transcribeBeam` call builds otherwise.
     public func prepareBeamSearch() throws {
-        guard entries["dec.embed"]?.dtype == "q4_g32" else {
-            throw EngineError.badModel("beam search needs a compact model with a 4-bit decoder; this one's is \(entries["dec.embed"]?.dtype ?? "missing")")
+        let dtype = entries["dec.embed"]?.dtype ?? "missing"
+        guard dtype == "q4_g32" || dtype.hasPrefix("tr") else {  // trellis decoders are unpacked to 4 bits at load
+            throw EngineError.badModel("beam search needs a compact model with a 4-bit or trellis-coded decoder; this one's is \(dtype)")
         }
         if beamState == nil { beamState = try CompactBeamState(engine: self) }
     }
@@ -139,7 +140,7 @@ extension CompactEngine {
             en.setComputePipelineState(bs.decNextMarginQ4)
             en.setBuffer(bs.logitsShared, offset: 0, index: 0); en.setBuffer(tokens, offset: 0, index: 1)
             en.setBuffer(state, offset: 0, index: 2); en.setBytes(&vocabBytes, length: 4, index: 3)
-            en.setBuffer(buffer, offset: decHead.codesOff, index: 4); en.setBuffer(buffer, offset: decHead.scalesOff, index: 5)
+            en.setBuffer(decHead.buffer, offset: decHead.codesOff, index: 4); en.setBuffer(decHead.buffer, offset: decHead.scalesOff, index: 5)
             en.setBuffer(xd, offset: 0, index: 6); en.setBuffer(indirectArgs, offset: 0, index: 7)
             en.setBytes(&numIndirect, length: 4, index: 8); en.setBuffer(bs.marginsBuf, offset: 0, index: 9)
             en.setBuffer(bs.isWordBuf, offset: 0, index: 10)
@@ -160,7 +161,7 @@ extension CompactEngine {
 
         let ee = pass.begin("b_embed")
         ee.setComputePipelineState(decEmbedPipe)
-        ee.setBuffer(buffer, offset: decHead.codesOff, index: 0); ee.setBuffer(buffer, offset: decHead.scalesOff, index: 1)
+        ee.setBuffer(decHead.buffer, offset: decHead.codesOff, index: 0); ee.setBuffer(decHead.buffer, offset: decHead.scalesOff, index: 1)
         ee.setBuffer(tokBuf, offset: 0, index: 2); ee.setBuffer(xd, offset: 0, index: 3)
         ee.setBuffer(stBuf, offset: 0, index: 4); ee.setBytes(&M, length: 4, index: 5)
         ee.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))

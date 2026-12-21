@@ -72,39 +72,53 @@ final class TrellisTests: XCTestCase {
         }
     }
 
-    func testDecoderMultiplyMatchesTheFormat() throws {
+    /// The decoder's matrices are unpacked to 4 bits at load: each value must be the unrotated weight, to half a 4-bit step.
+    func testDecoderUnpackingMatchesTheFormat() throws {
         guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal device required") }
         let gpu = try GPU(), lib = try CompactEngine.compileKernels(gpu.device)
         let h = (0..<32).map { r in (0..<32).map { c in Float((r & c).nonzeroBitCount % 2 == 0 ? 1 : -1) / Float(32).squareRoot() } }
-        for (bits, name, perGroup, threads) in [(2, "r1_s2", 4, 64), (3, "r1_s2", 4, 64), (2, "r4_s8", 64, 256), (3, "r4_s8", 64, 256)] {
-            let c = Coded(bits: bits, N: 96, K: 1024)
-            let x = (0..<c.K).map { Float16(Float(($0 * 37) % 251 - 125) / 128) }
-            let constants = MTLFunctionConstantValues()
-            var epi: Int32 = 5, no = false, yes = true  // 5: write floats
-            constants.setConstantValue(&epi, type: .int, index: 0)
-            for i in 1...3 { constants.setConstantValue(&no, type: .bool, index: i) }
-            constants.setConstantValue(&yes, type: .bool, index: 4)
-            let pipe = try gpu.device.makeComputePipelineState(function: lib.makeFunction(name: "gemv_nf\(bits)_\(name)", constantValues: constants))
-            let out = buffer(gpu, [Float](repeating: 0, count: c.N))
-            var params = (Int32(c.N), Int32(c.K), Int32(1), Float(1), Float(1e-5))
-            try run(gpu) { e in
-                e.setComputePipelineState(pipe)
-                e.setBuffer(buffer(gpu, c.words), offset: 0, index: 0); e.setBuffer(buffer(gpu, x), offset: 0, index: 1)
-                e.setBuffer(buffer(gpu, c.scales), offset: 0, index: 2); e.setBuffer(out, offset: 0, index: 3)
-                e.setBytes(&params, length: 20, index: 4); e.setBuffer(buffer(gpu, [Int32](repeating: 0, count: 8)), offset: 0, index: 5)
-                e.setBuffer(buffer(gpu, [Float](repeating: 1, count: c.K)), offset: 0, index: 6)
-                e.setBuffer(buffer(gpu, c.book), offset: 0, index: 7)
-                e.setThreadgroupMemoryLength(c.K * 2, index: 0)
-                e.dispatchThreadgroups(MTLSize(width: (c.N + perGroup - 1) / perGroup, height: 1, depth: 1),
-                                       threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
-            }
-            let turned = (0..<c.K).map { k in (0..<32).reduce(Float(0)) { $0 + h[k % 32][$1] * Float(x[k / 32 * 32 + $1]) } }
-            let got = out.contents().assumingMemoryBound(to: Float.self)
-            for n in 0..<c.N {
-                var want: Float = 0, size: Float = 0
-                for k in 0..<c.K { let t = c.weight(n, k) * turned[k]; want += t; size += abs(t) }
-                XCTAssertEqual(got[n], want, accuracy: size * 0.002 + 1e-4, "\(bits) bits, \(name), row \(n)")
-            }
+        for bits in [2, 3] {
+            let c = Coded(bits: bits, N: 40, K: 1024), n = c.N * c.K
+            let codes = c.words.count * 4, book = codes + c.scales.count + c.scales.count % 2
+            let file = gpu.device.makeBuffer(length: book + 512, options: .storageModeShared)!
+            c.words.withUnsafeBytes { file.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+            c.scales.withUnsafeBytes { (file.contents() + codes).copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+            c.book.withUnsafeBytes { (file.contents() + book).copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+            let entry = CompactEngine.Entry(offset: 0, scales_offset: codes, book_offset: book, shape: [c.N, c.K], dtype: "tr\(bits)_g64", h32: true)
+            let toQ4 = try CompactEngine.TrellisToQ4(gpu: gpu, lib: lib, largest: n)
+            let unpack = try gpu.device.makeComputePipelineState(function: lib.makeFunction(name: "dequant_tr\(bits)_to_f16")!)
+            let out = try toQ4.add(entry, from: file, unpack: unpack)
+            try toQ4.finish()
+            let got = gpu.device.makeBuffer(length: out.buffer.length, options: .storageModeShared)!
+            let cb = gpu.queue.makeCommandBuffer()!, blit = cb.makeBlitCommandEncoder()!
+            blit.copy(from: out.buffer, sourceOffset: 0, to: got, destinationOffset: 0, size: got.length)
+            blit.endEncoding(); cb.commit(); cb.waitUntilCompleted()
+
+            let nibbles = got.contents().assumingMemoryBound(to: UInt8.self)
+            let steps = (got.contents() + out.scalesOff).assumingMemoryBound(to: SIMD2<Float16>.self)  // step, lowest value
+            for row in 0..<c.N { for g in 0..<c.K / 32 {
+                let turned = (0..<32).map { c.weight(row, g * 32 + $0) }
+                let i = row * c.K / 32 + g, size = turned.map(abs).max()!
+                for k in 0..<32 {
+                    let want = (0..<32).reduce(Float(0)) { $0 + h[k][$1] * turned[$1] }
+                    let byte = nibbles[i * 16 + k % 16], code = k < 16 ? byte & 15 : byte >> 4
+                    let value = Float(code) * Float(steps[i].x) + Float(steps[i].y)
+                    XCTAssertEqual(value, want, accuracy: Float(steps[i].x) * 0.51 + size * 0.02 + 1e-4, "\(bits) bits, row \(row), column \(g * 32 + k)")
+                }
+            } }
         }
+    }
+
+    func testBadEntriesAreRefused() throws {
+        func entry(_ dtype: String = "tr2_g64", _ shape: [Int] = [8, 128], scales: Int? = 256, book: Int? = 272, h32: Bool? = true) -> CompactEngine.Entry {
+            CompactEngine.Entry(offset: 0, scales_offset: scales, book_offset: book, shape: shape, dtype: dtype, h32: h32)
+        }
+        XCTAssertNoThrow(try entry().checkTrellis("w", fileLength: 784))
+        XCTAssertThrowsError(try entry().checkTrellis("w", fileLength: 783), "codebook runs past the end")
+        XCTAssertThrowsError(try entry("tr4_g64").checkTrellis("w", fileLength: 4096))
+        XCTAssertThrowsError(try entry("tr2_g64", [8, 100]).checkTrellis("w", fileLength: 4096))
+        XCTAssertThrowsError(try entry(book: nil).checkTrellis("w", fileLength: 4096))
+        XCTAssertThrowsError(try entry(book: 273).checkTrellis("w", fileLength: 4096))
+        XCTAssertThrowsError(try entry(h32: nil).checkTrellis("w", fileLength: 4096))
     }
 }

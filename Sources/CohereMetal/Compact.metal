@@ -19,6 +19,8 @@ constant int C_EPI [[function_constant(0)]];
 constant bool C_HAS_BIAS [[function_constant(1)]];
 constant bool C_NORM [[function_constant(2)]];
 constant bool C_SKIP_INV [[function_constant(3)]];
+constant bool C_TRELLIS_SET [[function_constant(4)]];
+constant bool C_TRELLIS = is_function_constant_defined(C_TRELLIS_SET) && C_TRELLIS_SET;
 
 constant int CEPI_STORE = 0, CEPI_SWIGLU = 1, CEPI_GLU = 2, CEPI_SILU = 3, CEPI_RESIDUAL = 4, CEPI_FLOAT = 5, CEPI_ARGMAX = 6;
 
@@ -250,6 +252,61 @@ template [[host_name("gemm_nf4_64x32_4")]] kernel void gemm_nf<64, 32, 4, 4>(
 template [[host_name("gemm_nf4_64x64_4")]] kernel void gemm_nf<64, 64, 4, 4>(
     device const half *, device const uint *, device const half *, device const float *, device void *, constant CompactGemmParams &, threadgroup half *, uint2, uint);
 
+// Trellis-coded weights (tools/trellis.py), 2 or 3 bits each. A weight's value is looked up with 8 bits: its own, and
+// those of the weights above it in the same column (3 rows up at 2 bits, 2 at 3 bits). They are all in the file already,
+// so every row can be unpacked on its own. Above the first row there are zeros.
+//   codes   per 64 weights: 4 words with the low 2 bits, 16 weights to a word; at 3 bits, 2 more words with the third bit
+//   scales  one signed byte per 64 weights: log2 of the scale, in eighths
+//   book    256 values
+inline float trellis_scale(device const char *scales, uint g) {
+    return exp2(float(scales[g]) * 0.125f);
+}
+
+template <int BITS>
+inline half4x4 trellis16(device const uint *codes, constant half *book, uint g, uint qtr, uint per, uint row) {
+    uchar4 b[4];  // b[m] holds the windows of weights m, m + 4, m + 8 and m + 12
+    if (BITS == 2) {
+        const uint at = g * 4 + qtr, up = per * 4;
+        const uint w0 = codes[at];
+        const uint w1 = row > 0 ? codes[at - up] : 0u;
+        const uint w2 = row > 1 ? codes[at - 2 * up] : 0u;
+        const uint w3 = row > 2 ? codes[at - 3 * up] : 0u;
+        const uint even01 = (w0 & 0x33333333u) | ((w1 & 0x33333333u) << 2), odd01 = ((w0 >> 2) & 0x33333333u) | (w1 & 0xCCCCCCCCu);
+        const uint even23 = (w2 & 0x33333333u) | ((w3 & 0x33333333u) << 2), odd23 = ((w2 >> 2) & 0x33333333u) | (w3 & 0xCCCCCCCCu);
+        b[0] = as_type<uchar4>((even01 & 0x0F0F0F0Fu) | ((even23 & 0x0F0F0F0Fu) << 4));
+        b[1] = as_type<uchar4>((odd01 & 0x0F0F0F0Fu) | ((odd23 & 0x0F0F0F0Fu) << 4));
+        b[2] = as_type<uchar4>(((even01 >> 4) & 0x0F0F0F0Fu) | (even23 & 0xF0F0F0F0u));
+        b[3] = as_type<uchar4>(((odd01 >> 4) & 0x0F0F0F0Fu) | (odd23 & 0xF0F0F0F0u));
+    } else {
+        const uint at = g * 6, up = per * 6, hi = 4 + (qtr >> 1), sh = (qtr & 1) * 4;
+        const uint l0 = codes[at + qtr], h0 = codes[at + hi] >> sh;
+        const uint l1 = row > 0 ? codes[at - up + qtr] : 0u, h1 = row > 0 ? codes[at - up + hi] >> sh : 0u;
+        const uint l2 = row > 1 ? codes[at - 2 * up + qtr] : 0u;
+        _Pragma("unroll")
+        for (uint m = 0; m < 4; ++m)
+            b[m] = as_type<uchar4>(((l0 >> (2 * m)) & 0x03030303u) | (((h0 >> m) & 0x01010101u) << 2)
+                                   | (((l1 >> (2 * m)) & 0x03030303u) << 3) | (((h1 >> m) & 0x01010101u) << 5)
+                                   | (((l2 >> (2 * m)) & 0x03030303u) << 6));
+    }
+    half4x4 v;
+    _Pragma("unroll")
+    for (int j = 0; j < 4; ++j) v[j] = half4(book[b[0][j]], book[b[1][j]], book[b[2][j]], book[b[3][j]]);
+    return v;
+}
+
+template <int BITS>
+inline float dot_trellis64(device const uint *codes, constant half *book, float s, uint g, uint per, uint row,
+                           threadgroup const half4 *xg4) {
+    float acc = 0.0f;
+    _Pragma("unroll")
+    for (uint q = 0; q < 4; ++q) {
+        const half4x4 v = trellis16<BITS>(codes, book, g, q, per, row);
+        _Pragma("unroll")
+        for (int j = 0; j < 4; ++j) acc += dot(float4(v[j]), float4(xg4[q * 4 + j]));
+    }
+    return acc * s;
+}
+
 // Pure 32-bit NF dot product with direct constant-table lookup (zero ulong, zero simd_shuffle!)
 template <int BITS>
 inline float dot_group64_h4(device const uint *codes, float s, uint gIdx, threadgroup const half4 *xg4) {
@@ -301,6 +358,7 @@ kernel void gemv_nf(device const uint *codes [[buffer(0)]],
                     constant CompactGemvParams &p [[buffer(4)]],
                     device const CompactDecState *st [[buffer(5)]],
                     device const float *normW [[buffer(6)]],
+                    constant half *book [[buffer(7), function_constant(C_TRELLIS)]],
                     threadgroup half *x_tg [[threadgroup(0)]],
                     uint tg [[threadgroup_position_in_grid]],
                     uint tid [[thread_index_in_threadgroup]],
@@ -361,10 +419,16 @@ kernel void gemv_nf(device const uint *codes [[buffer(0)]],
                 const int row = row0 + r;
                 if (row < p.N) {
                     const uint gIdx = uint(row) * uint(nGroups) + uint(g);
-                    acc[r] += dot_group64_h4<BITS>(codes, float(scales[gIdx]), gIdx, xg4);
-                    if (paired) {
-                        const uint gIdx2 = uint(row + p.N) * uint(nGroups) + uint(g);
-                        acc2[r] += dot_group64_h4<BITS>(codes, float(scales[gIdx2]), gIdx2, xg4);
+                    const uint gIdx2 = uint(row + p.N) * uint(nGroups) + uint(g);
+                    if (C_TRELLIS) {
+                        device const char *sc = (device const char *)scales;
+                        acc[r] += dot_trellis64<BITS>(codes, book, trellis_scale(sc, gIdx), gIdx, uint(nGroups), uint(row), xg4);
+                        if (paired)
+                            acc2[r] += dot_trellis64<BITS>(codes, book, trellis_scale(sc, gIdx2), gIdx2, uint(nGroups),
+                                                           uint(row + p.N), xg4);
+                    } else {
+                        acc[r] += dot_group64_h4<BITS>(codes, float(scales[gIdx]), gIdx, xg4);
+                        if (paired) acc2[r] += dot_group64_h4<BITS>(codes, float(scales[gIdx2]), gIdx2, xg4);
                     }
                 }
             }
@@ -430,19 +494,23 @@ kernel void gemv_nf(device const uint *codes [[buffer(0)]],
 }
 
 template [[host_name("gemv_nf2_r1_s4")]] kernel void gemv_nf<2, 1, 4>(
-    device const uint *, device const void *, device const half *, device void *, constant CompactGemvParams &, device const CompactDecState *, device const float *, threadgroup half *, uint, uint, uint, uint);
+    device const uint *, device const void *, device const half *, device void *, constant CompactGemvParams &, device const CompactDecState *, device const float *, constant half *, threadgroup half *, uint, uint, uint, uint);
+template [[host_name("gemv_nf2_r1_s2")]] kernel void gemv_nf<2, 1, 2>(
+    device const uint *, device const void *, device const half *, device void *, constant CompactGemvParams &, device const CompactDecState *, device const float *, constant half *, threadgroup half *, uint, uint, uint, uint);
+template [[host_name("gemv_nf2_r4_s8")]] kernel void gemv_nf<2, 4, 8>(
+    device const uint *, device const void *, device const half *, device void *, constant CompactGemvParams &, device const CompactDecState *, device const float *, constant half *, threadgroup half *, uint, uint, uint, uint);
 template [[host_name("gemv_nf2_r2_s8")]] kernel void gemv_nf<2, 2, 8>(
-    device const uint *, device const void *, device const half *, device void *, constant CompactGemvParams &, device const CompactDecState *, device const float *, threadgroup half *, uint, uint, uint, uint);
+    device const uint *, device const void *, device const half *, device void *, constant CompactGemvParams &, device const CompactDecState *, device const float *, constant half *, threadgroup half *, uint, uint, uint, uint);
 template [[host_name("gemv_nf3_r1_s2")]] kernel void gemv_nf<3, 1, 2>(
-    device const uint *, device const void *, device const half *, device void *, constant CompactGemvParams &, device const CompactDecState *, device const float *, threadgroup half *, uint, uint, uint, uint);
+    device const uint *, device const void *, device const half *, device void *, constant CompactGemvParams &, device const CompactDecState *, device const float *, constant half *, threadgroup half *, uint, uint, uint, uint);
 template [[host_name("gemv_nf3_r1_s4")]] kernel void gemv_nf<3, 1, 4>(
-    device const uint *, device const void *, device const half *, device void *, constant CompactGemvParams &, device const CompactDecState *, device const float *, threadgroup half *, uint, uint, uint, uint);
+    device const uint *, device const void *, device const half *, device void *, constant CompactGemvParams &, device const CompactDecState *, device const float *, constant half *, threadgroup half *, uint, uint, uint, uint);
 template [[host_name("gemv_nf3_r2_s8")]] kernel void gemv_nf<3, 2, 8>(
-    device const uint *, device const void *, device const half *, device void *, constant CompactGemvParams &, device const CompactDecState *, device const float *, threadgroup half *, uint, uint, uint, uint);
+    device const uint *, device const void *, device const half *, device void *, constant CompactGemvParams &, device const CompactDecState *, device const float *, constant half *, threadgroup half *, uint, uint, uint, uint);
 template [[host_name("gemv_nf3_r4_s8")]] kernel void gemv_nf<3, 4, 8>(
-    device const uint *, device const void *, device const half *, device void *, constant CompactGemvParams &, device const CompactDecState *, device const float *, threadgroup half *, uint, uint, uint, uint);
+    device const uint *, device const void *, device const half *, device void *, constant CompactGemvParams &, device const CompactDecState *, device const float *, constant half *, threadgroup half *, uint, uint, uint, uint);
 template [[host_name("gemv_nf4_r4_s8")]] kernel void gemv_nf<4, 4, 8>(
-    device const uint *, device const void *, device const half *, device void *, constant CompactGemvParams &, device const CompactDecState *, device const float *, threadgroup half *, uint, uint, uint, uint);
+    device const uint *, device const void *, device const half *, device void *, constant CompactGemvParams &, device const CompactDecState *, device const float *, constant half *, threadgroup half *, uint, uint, uint, uint);
 
 inline void write_embed_row_nf3(device const uint *codes, device const half *scales, int tokId,
                                 device float *xRow, uint sg, uint lane)
@@ -621,6 +689,104 @@ kernel void dec_next_nf4(device const CompactArgmaxPair *pairs [[buffer(0)]],
     if (tid == 0) st->pos = pos + 1;
 }
 
+template <int BITS>
+inline void write_embed_row_tr(device const uint *codes, device const char *scales, constant half *book,
+                               int tokId, device float *xRow, uint sg, uint lane)
+{
+    _Pragma("unroll")
+    for (int blk = 0; blk < 4; ++blk) {
+        const uint b32 = sg * 4 + uint(blk), g = uint(tokId) * 16u + (b32 >> 1), w = (b32 & 1) * 32 + lane;
+        const half4x4 v = trellis16<BITS>(codes, book, g, w >> 4, 16, uint(tokId));
+        const float s = trellis_scale(scales, g);
+        xRow[b32 * 32 + lane] = hadamard32(float(v[(w >> 2) & 3][w & 3]) * s, lane);
+    }
+}
+
+template <int BITS>
+kernel void dec_embed_tr(device const uint *codes [[buffer(0)]],
+                          device const char *scales [[buffer(1)]],
+                          device const int *tokens [[buffer(2)]],
+                          device float *x [[buffer(3)]],
+                          device const CompactDecState *st [[buffer(4)]],
+                          constant int &M [[buffer(5)]],
+                          constant half *book [[buffer(9)]],
+                          uint row [[threadgroup_position_in_grid]],
+                          uint lane [[thread_index_in_simdgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]])
+{
+    if (st->done || int(row) >= M) return;
+    const int tok = tokens[st->pos - (M - 1) + int(row)];
+    write_embed_row_tr<BITS>(codes, scales, book, tok, x + int(row) * 1024, sg, lane);
+}
+
+template <int BITS>
+kernel void dec_next_tr(device const CompactArgmaxPair *pairs [[buffer(0)]],
+                         device int *tokens [[buffer(1)]],
+                         device CompactDecState *st [[buffer(2)]],
+                         constant int &numPairs [[buffer(3)]],
+                         device const uint *embedCodes [[buffer(4)]],
+                         device const char *embedScales [[buffer(5)]],
+                         device float *x [[buffer(6)]],
+                         device CompactIndirectArgs *indirectArgs [[buffer(7)]],
+                         constant int &numIndirect [[buffer(8)]],
+                         constant half *book [[buffer(9)]],
+                         uint tid [[thread_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]],
+                         uint sg [[simdgroup_index_in_threadgroup]])
+{
+    if (st->done) return;
+    threadgroup float bv[8];
+    threadgroup int bi[8];
+    threadgroup int nextTok, finished = 0;
+    const int pos = st->pos;
+    float best = -INFINITY;
+    int idx = 0x7FFFFFFF;
+    for (int i = int(tid); i < numPairs; i += 256) {
+        const CompactArgmaxPair ap = pairs[i];
+        if (ap.val > best || (ap.val == best && ap.idx < idx)) { best = ap.val; idx = ap.idx; }
+    }
+    _Pragma("unroll")
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = simd_shuffle_down(best, off);
+        const int oi = simd_shuffle_down(idx, off);
+        if (ov > best || (ov == best && oi < idx)) { best = ov; idx = oi; }
+    }
+    if (lane == 0) { bv[sg] = best; bi[sg] = idx; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        best = lane < 8 ? bv[lane] : -INFINITY;
+        idx = lane < 8 ? bi[lane] : 0x7FFFFFFF;
+        _Pragma("unroll")
+        for (int off = 4; off > 0; off >>= 1) {
+            const float ov = simd_shuffle_down(best, off);
+            const int oi = simd_shuffle_down(idx, off);
+            if (ov > best || (ov == best && oi < idx)) { best = ov; idx = oi; }
+        }
+        if (lane == 0) {
+            tokens[pos + 1] = idx;
+            nextTok = idx;
+            finished = idx == st->eos || pos + 2 >= st->maxLen;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (finished) {
+        if (tid == 0) st->done = 1;
+        if (int(tid) < numIndirect) indirectArgs[tid] = { 0, 0, 0 };
+        return;
+    }
+    write_embed_row_tr<BITS>(embedCodes, embedScales, book, nextTok, x, sg, lane);
+    if (tid == 0) st->pos = pos + 1;
+}
+
+template [[host_name("dec_embed_tr2")]] kernel void dec_embed_tr<2>(device const uint *, device const char *, device const int *, device float *,
+    device const CompactDecState *, constant int &, constant half *, uint, uint, uint);
+template [[host_name("dec_next_tr2")]] kernel void dec_next_tr<2>(device const CompactArgmaxPair *, device int *, device CompactDecState *, constant int &,
+    device const uint *, device const char *, device float *, device CompactIndirectArgs *, constant int &, constant half *, uint, uint, uint);
+template [[host_name("dec_embed_tr3")]] kernel void dec_embed_tr<3>(device const uint *, device const char *, device const int *, device float *,
+    device const CompactDecState *, constant int &, constant half *, uint, uint, uint);
+template [[host_name("dec_next_tr3")]] kernel void dec_next_tr<3>(device const CompactArgmaxPair *, device int *, device CompactDecState *, constant int &,
+    device const uint *, device const char *, device float *, device CompactIndirectArgs *, constant int &, constant half *, uint, uint, uint);
+
 kernel void sub_conv0_tile(device const float *mel [[buffer(0)]],
                            device const float *w [[buffer(1)]],
                            device const float *b [[buffer(2)]],
@@ -771,6 +937,29 @@ kernel void dequant_q3bp_to_f16(device const uint *codes [[buffer(0)]],
         dst4[j] = fma(half4(p0, p1), s4, m4);
     }
 }
+
+template <int BITS>
+kernel void dequant_tr_to_f16(device const uint *codes [[buffer(0)]],
+                              device const char *scales [[buffer(1)]],
+                              device half *out [[buffer(2)]],
+                              constant int2 &dims [[buffer(3)]],         // groups, groups per row
+                              constant half *book [[buffer(4)]],
+                              uint gid [[thread_position_in_grid]])
+{
+    const uint g = gid >> 2, qtr = gid & 3, per = uint(dims.y);
+    if (int(g) >= dims.x) return;
+    const uint row = g / per;
+    half4x4 v = trellis16<BITS>(codes, book, g, qtr, per, row);
+    const half s = half(trellis_scale(scales, g));
+    device half4 *dst = (device half4 *)(out + size_t(g) * 64 + qtr * 16);
+    _Pragma("unroll")
+    for (int j = 0; j < 4; ++j) dst[j] = v[j] * s;
+}
+
+template [[host_name("dequant_tr2_to_f16")]] kernel void dequant_tr_to_f16<2>(
+    device const uint *, device const char *, device half *, constant int2 &, constant half *, uint);
+template [[host_name("dequant_tr3_to_f16")]] kernel void dequant_tr_to_f16<3>(
+    device const uint *, device const char *, device half *, constant int2 &, constant half *, uint);
 
 // Fused H32-unrotating micro-dequantization (1 simdgroup = 32 lanes per 64-weight group):
 // Unrotates W' * H32 in registers while overlapped with matmul2d, eliminating ALL 99 h32Inplace dispatches!

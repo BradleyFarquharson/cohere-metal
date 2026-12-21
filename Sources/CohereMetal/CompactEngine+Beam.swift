@@ -45,6 +45,9 @@ final class CompactBeamState {
 extension CompactEngine {
     /// Builds the beam search's pipelines and buffers, which the first `transcribeBeam` call builds otherwise.
     public func prepareBeamSearch() throws {
+        guard entries["dec.embed"]?.dtype == "q4_g32" else {
+            throw EngineError.badModel("beam search needs a compact model with a 4-bit decoder; this one's is \(entries["dec.embed"]?.dtype ?? "missing")")
+        }
         if beamState == nil { beamState = try CompactBeamState(engine: self) }
     }
 

@@ -6,6 +6,19 @@ extension Engine {
         public let text: String
         public let start: Double
         public let end: Double
+        public let confidence: Double?
+
+        public init(text: String, start: Double, end: Double, confidence: Double? = nil) {
+            self.text = text
+            self.start = start
+            self.end = end
+            self.confidence = confidence
+        }
+    }
+
+    public struct WordConfidence: Equatable, Codable, Sendable {
+        public let text: String
+        public let confidence: Double
     }
 
     /// A transcript with every word's start and end.
@@ -13,6 +26,8 @@ extension Engine {
         public let text: String
         /// Each word of `text` that has letters or digits, in order (words of punctuation alone have no time).
         public let words: [Word]
+        public let wordConfidences: [WordConfidence]
+        public let meanConfidence: Double?
         public let timing: Timing
         /// CPU seconds spent aligning the words, on top of `timing.total`.
         public let alignSeconds: Double
@@ -21,16 +36,25 @@ extension Engine {
         public let alignmentError: String?
     }
 
-    /// Transcribes 16 kHz mono samples in [-1, 1) and, with `timestamps`, times every word with the model's own word
-    /// timestamp heads, as transformers' `align_word_timestamps` does. Without timestamps this is exactly
-    /// `transcribe(_:mode:language:)`. With them every chunk encodes on the GPU (the heads read two of its blocks, which
-    /// the Neural Engine encoder doesn't give back), the same pass feeds the two small heads, and each chunk's words are
-    /// aligned on the CPU. Silent chunks are skipped and looping ones decoded again as halves, as without timestamps.
-    /// Chinese and Japanese, which transformers times token by token rather than word by word, aren't supported yet.
-    public func transcribe(_ audio: [Float], mode: Mode = .clean, language: String = "en", timestamps: Bool) throws -> Transcript {
+    public func transcribe(_ audio: [Float], mode: Mode = .clean, language: String = "en",
+                           timestamps: Bool, confidence: Bool = false) throws -> Transcript {
         guard timestamps else {
-            let (text, timing) = try transcribe(audio, mode: mode, language: language)
-            return Transcript(text: text, words: [], timing: timing, alignSeconds: 0, alignmentError: nil)
+            if !confidence {
+                let (text, timing) = try transcribe(audio, mode: mode, language: language)
+                return Transcript(text: text, words: [], wordConfidences: [], meanConfidence: nil,
+                                  timing: timing, alignSeconds: 0, alignmentError: nil)
+            }
+            let mel = model.config.mel
+            let limit = Int((mel.max_clip_s - mel.overlap_s) * 16000)
+            let chunks = audio.count <= limit ? [audio[...]] : Engine.split(audio, config: mel)
+            var out = Timed()
+            for chunk in chunks {
+                try confChunk(chunk, mode: mode, language: language, depth: 0, into: &out)
+            }
+            let meanC = out.wordConfs.isEmpty ? nil : exp(out.wordConfs.map { log(max(1e-12, $0.confidence)) }.reduce(0, +) / Double(out.wordConfs.count))
+            return Transcript(text: out.texts.joined(separator: Engine.separator(language)), words: [],
+                              wordConfidences: out.wordConfs, meanConfidence: meanC,
+                              timing: out.timing, alignSeconds: 0, alignmentError: nil)
         }
         guard language != "zh" && language != "ja" else {
             throw EngineError.unsupported("word timestamps for '\(language)' aren't supported yet (Chinese and Japanese are timed by token).")
@@ -45,10 +69,14 @@ extension Engine {
         // Each chunk's times start where the frames of the chunks before it end, as transformers offsets them.
         var offset = 0
         for chunk in chunks {
-            try timeChunk(chunk, mode: mode, language: language, offset: offset, depth: 0, into: &out)
+            try timeChunk(chunk, mode: mode, language: language, offset: offset, depth: 0, confidence: confidence, into: &out)
             offset += chunk.count / mel.hop
         }
-        return Transcript(text: out.texts.joined(separator: Engine.separator(language)), words: out.words, timing: out.timing,
+        let meanC: Double? = confidence && !out.wordConfs.isEmpty
+            ? exp(out.wordConfs.map { log(max(1e-12, $0.confidence)) }.reduce(0, +) / Double(out.wordConfs.count))
+            : nil
+        return Transcript(text: out.texts.joined(separator: Engine.separator(language)), words: out.words,
+                          wordConfidences: out.wordConfs, meanConfidence: meanC, timing: out.timing,
                           alignSeconds: out.alignSeconds, alignmentError: out.errors.isEmpty ? nil : out.errors.joined(separator: " "))
     }
 
@@ -81,27 +109,43 @@ extension Engine {
     }
 
     private struct Timed {
-        var texts: [String] = [], words: [Word] = [], errors: [String] = []
+        var texts: [String] = [], words: [Word] = [], wordConfs: [WordConfidence] = [], errors: [String] = []
         var timing = Timing(), alignSeconds = 0.0
+    }
+
+    private func confChunk(_ chunk: ArraySlice<Float>, mode: Mode, language: String, depth: Int, into out: inout Timed) throws {
+        guard Engine.peakAmplitude(chunk) >= Engine.silencePeakThreshold else { return }
+        let r = try transcribeChunkDetailed(chunk, mode: mode, language: language, heads: nil, confidence: true)
+        out.timing.add(r.timing)
+        if needsRecovery(chunk, text: r.text, hitCap: r.hitCap, depth: depth) {
+            let cut = Engine.quietMidpoint(chunk, win: model.config.mel.min_energy_window)
+            try confChunk(chunk[chunk.startIndex..<cut], mode: mode, language: language, depth: depth + 1, into: &out)
+            try confChunk(chunk[cut..<chunk.endIndex], mode: mode, language: language, depth: depth + 1, into: &out)
+            return
+        }
+        if !r.text.isEmpty { out.texts.append(r.text) }
+        out.wordConfs.append(contentsOf: r.wordConfidences.map { WordConfidence(text: $0.text, confidence: $0.confidence) })
     }
 
     /// One chunk starting `offset` frames into the audio: skipped when silent, split in two at its quietest point near
     /// the middle when the decoder loops or runs out of steps (each half then timed on its own), otherwise aligned.
     private func timeChunk(_ chunk: ArraySlice<Float>, mode: Mode, language: String, offset: Int, depth: Int,
-                           into out: inout Timed) throws {
+                           confidence: Bool = false, into out: inout Timed) throws {
         guard Engine.peakAmplitude(chunk) >= Engine.silencePeakThreshold else { return }
         let hop = model.config.mel.hop
-        let (text, t, hitCap) = try transcribeChunk(chunk, mode: mode, language: language, heads: alignment!.heads)
-        out.timing.add(t)
-        if needsRecovery(chunk, text: text, hitCap: hitCap, depth: depth) {
+        let r = try transcribeChunkDetailed(chunk, mode: mode, language: language, heads: alignment!.heads, confidence: confidence)
+        let text = r.text
+        out.timing.add(r.timing)
+        if needsRecovery(chunk, text: text, hitCap: r.hitCap, depth: depth) {
             let cut = Engine.quietMidpoint(chunk, win: model.config.mel.min_energy_window)
-            try timeChunk(chunk[chunk.startIndex..<cut], mode: mode, language: language, offset: offset, depth: depth + 1, into: &out)
+            try timeChunk(chunk[chunk.startIndex..<cut], mode: mode, language: language, offset: offset, depth: depth + 1, confidence: confidence, into: &out)
             try timeChunk(chunk[cut..<chunk.endIndex], mode: mode, language: language,
-                          offset: offset + (cut - chunk.startIndex) / hop, depth: depth + 1, into: &out)
+                          offset: offset + (cut - chunk.startIndex) / hop, depth: depth + 1, confidence: confidence, into: &out)
             return
         }
         let (T, _, _, T3) = frames(chunk.count)
         guard !text.isEmpty && T >= 2 else { return }
+        let preCount = out.words.count
         try timeWords(text, T: T, T3: T3, offset: offset, into: &out) { classes in
             // The boundary head ran with the encoder. Only the CTC rows depend on the decoded text.
             var timing = Timing()
@@ -116,6 +160,24 @@ extension Engine {
             if let error = cb.error { throw error }
             timing.encoder = Date().timeIntervalSince(submit)
             return timing
+        }
+        if confidence {
+            out.wordConfs.append(contentsOf: r.wordConfidences.map { WordConfidence(text: $0.text, confidence: $0.confidence) })
+            var cursor = 0
+            for idx in preCount..<out.words.count {
+                let w = out.words[idx]
+                var matched: Double? = nil
+                for j in cursor..<r.wordConfidences.count {
+                    if r.wordConfidences[j].text == w.text {
+                        matched = r.wordConfidences[j].confidence
+                        cursor = j + 1
+                        break
+                    }
+                }
+                if let c = matched {
+                    out.words[idx] = Word(text: w.text, start: w.start, end: w.end, confidence: c)
+                }
+            }
         }
         out.texts.append(text)
     }

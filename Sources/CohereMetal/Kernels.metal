@@ -2120,6 +2120,89 @@ kernel void dec_next_margin(device const float *logits [[buffer(0)]],
     if (tid == 0) st->pos = pos + 1;
 }
 
+// Opt-in calibrated confidence decode: exact greedy argmax + exact softmax probability
+// `probs[pos + 1] = 1.0f / sum_i exp(logits[i] - max_logit)` over full float[vocab] logits.
+kernel void dec_next_prob(device const float *logits [[buffer(0)]],
+                          device int *tokens [[buffer(1)]],
+                          device DecState *st [[buffer(2)]],
+                          constant int &vocab [[buffer(3)]],
+                          device const half *E [[buffer(4)]],
+                          device float *x [[buffer(5)]],
+                          device DispatchIndirectArgs *indirectArgs [[buffer(6)]],
+                          constant int &numIndirect [[buffer(7)]],
+                          device float *probs [[buffer(8)]],
+                          uint tid [[thread_position_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]])
+{
+    if (st->done) return;
+    threadgroup float bv[8], sv[8];
+    threadgroup int bi[8];
+    threadgroup float maxVal;
+    threadgroup int next, finished = 0;
+    const int pos = st->pos;
+    float best = -INFINITY;
+    int idx = 0x7FFFFFFF;
+    for (int i = int(tid); i < vocab; i += 256) {
+        const float v = logits[i];
+        if (v > best || (v == best && i < idx)) { best = v; idx = i; }
+    }
+    _Pragma("unroll")
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = simd_shuffle_down(best, off);
+        const int oi = simd_shuffle_down(idx, off);
+        if (ov > best || (ov == best && oi < idx)) { best = ov; idx = oi; }
+    }
+    if (lane == 0) { bv[sg] = best; bi[sg] = idx; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        best = lane < 8 ? bv[lane] : -INFINITY;
+        idx = lane < 8 ? bi[lane] : 0x7FFFFFFF;
+        _Pragma("unroll")
+        for (int off = 4; off > 0; off >>= 1) {
+            const float ov = simd_shuffle_down(best, off);
+            const int oi = simd_shuffle_down(idx, off);
+            if (ov > best || (ov == best && oi < idx)) { best = ov; idx = oi; }
+        }
+        if (lane == 0) {
+            maxVal = best;
+            tokens[pos + 1] = idx;
+            next = idx;
+            finished = idx == st->eos || pos + 2 >= st->maxLen;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float m = maxVal;
+    float sumExp = 0.0f;
+    for (int i = int(tid); i < vocab; i += 256) {
+        sumExp += exp(logits[i] - m);
+    }
+    _Pragma("unroll")
+    for (int off = 16; off > 0; off >>= 1) {
+        sumExp += simd_shuffle_down(sumExp, off);
+    }
+    if (lane == 0) sv[sg] = sumExp;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float total = lane < 8 ? sv[lane] : 0.0f;
+        _Pragma("unroll")
+        for (int off = 4; off > 0; off >>= 1) {
+            total += simd_shuffle_down(total, off);
+        }
+        if (lane == 0) {
+            probs[pos + 1] = total > 0.0f ? (1.0f / total) : 0.0f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (finished) {
+        if (tid == 0) st->done = 1;
+        if (int(tid) < numIndirect) indirectArgs[tid] = { 0, 0, 0 };
+        return;
+    }
+    ((device float4 *)x)[tid] = float4(((device const half4 *)(E + next * 1024))[tid]);
+    if (tid == 0) st->pos = pos + 1;
+}
+
 // Research opt-in (--beam): copy `nPos` positions of KV cache across all L=4 layers x 4 kv_heads (16 slices).
 kernel void copy_kv_beam(device const half4 *srcK [[buffer(0)]],
                          device const half4 *srcV [[buffer(1)]],

@@ -5,7 +5,7 @@ import Foundation
 /// Minimal zero-dependency HTTP/1.1 transcription server (`cohere-metal serve`).
 /// Keeps one `Engine` loaded on the GPU so each request skips the model load. Requests are handled one at a time.
 enum HTTPServer {
-    static let maxBodyBytes = 64 * 1024 * 1024  // 64 MiB
+    static let maxBodyBytes = 256 * 1024 * 1024  // 256 MiB (supports ~70 min raw 16 kHz float32 PCM in memory)
     static let requestSeconds = 60.0             // to receive one whole request, headers and body
     static let headerSeconds = 5.0               // to receive its headers: a silent connection holds up every other
 
@@ -139,6 +139,7 @@ enum HTTPServer {
             var lang = nonBlank(req.query["language"])?.lowercased() ?? defaultLanguage
             var modeText = nonBlank(req.query["mode"])
             var wantTimestamps = parseBool(req.query["timestamps"])
+            var wantConfidence = parseBool(req.query["confidence"])
             let formatHint = req.query["format"]?.lowercased()
             var audioBytes = req.body
             var filename: String?
@@ -165,6 +166,9 @@ enum HTTPServer {
                 if let p = parts.first(where: { $0.name == "timestamps" }), let v = String(data: p.data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) {
                     wantTimestamps = parseBool(v)
                 }
+                if let p = parts.first(where: { $0.name == "confidence" }), let v = String(data: p.data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) {
+                    wantConfidence = parseBool(v)
+                }
             }
 
             var mode = defaultMode
@@ -181,7 +185,7 @@ enum HTTPServer {
             }
 
             guard let samples = decodedAudio(fd: fd, audioBytes, contentType: ct, filename: filename, formatHint: formatHint) else { return }
-            let result = try engine.transcribe(samples, mode: mode, language: lang, timestamps: wantTimestamps)
+            let result = try engine.transcribe(samples, mode: mode, language: lang, timestamps: wantTimestamps, confidence: wantConfidence)
             var payload: [String: Any] = [
                 "text": result.text,
                 "language": lang,
@@ -196,8 +200,18 @@ enum HTTPServer {
                 "tokens": result.timing.tokens,
             ]
             if wantTimestamps {
-                payload["words"] = result.words.map { ["text": $0.text, "start": $0.start, "end": $0.end] }
+                payload["words"] = result.words.map { w -> [String: Any] in
+                    var d: [String: Any] = ["text": w.text, "start": w.start, "end": w.end]
+                    if let c = w.confidence { d["confidence"] = (c * 10000).rounded() / 10000 }
+                    return d
+                }
                 if let err = result.alignmentError { payload["alignment_error"] = err }
+            }
+            if wantConfidence {
+                if let mc = result.meanConfidence { payload["mean_confidence"] = (mc * 10000).rounded() / 10000 }
+                payload["word_confidences"] = result.wordConfidences.map {
+                    ["text": $0.text, "confidence": ($0.confidence * 10000).rounded() / 10000]
+                }
             }
             sendJSON(fd: fd, status: 200, object: payload)
         } catch {
@@ -293,6 +307,9 @@ enum HTTPServer {
 
     private static func decodeAudioBytes(_ data: Data, contentType: String, filename: String?, formatHint: String?) throws -> [Float] {
         let ct = contentType.lowercased()
+        if formatHint == "pcmf32" || ct.contains("audio/pcm-f32") || filename?.lowercased().hasSuffix(".f32") == true {
+            return AudioLoader.fromPCMFloat32(data)
+        }
         if formatHint == "pcm16" || ct.contains("audio/pcm") || filename?.lowercased().hasSuffix(".pcm") == true {
             return AudioLoader.fromPCM16(data)
         }

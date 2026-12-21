@@ -19,9 +19,11 @@ extension Engine {
         static let maxBeams = 4
         let headFloat: Mat
         let decNextMargin: MTLComputePipelineState
+        let decNextProb: MTLComputePipelineState
         let copyKVBeam: MTLComputePipelineState
         let logitsShared: MTLBuffer
         let marginsBuf: MTLBuffer
+        let probsBuf: MTLBuffer
         let isWordBuf: MTLBuffer
         let beamK: [MTLBuffer]
         let beamV: [MTLBuffer]
@@ -57,6 +59,7 @@ extension Engine {
                                 multiRow: head.multiRow, multiPerGroup: 8, multiThreads: 256)
             }
             decNextMargin = try gpu.pipeline("dec_next_margin")
+            decNextProb = try gpu.pipeline("dec_next_prob")
             copyKVBeam = try gpu.pipeline("copy_kv_beam")
 
             let isWord = engine.detok.wordMask(vocab: dc.vocab, eos: engine.cfg.eos)
@@ -64,6 +67,7 @@ extension Engine {
             isWordBuf = dev.makeBuffer(bytes: isWord, length: dc.vocab, options: .storageModeShared)!
             logitsShared = dev.makeBuffer(length: dc.vocab * 4, options: .storageModeShared)!
             marginsBuf = dev.makeBuffer(length: engine.maxLen * 4, options: .storageModeShared)!
+            probsBuf = dev.makeBuffer(length: engine.maxLen * 4, options: .storageModeShared)!
             let kvBytes = dc.layers * dc.kv_heads * engine.maxLen * dc.head_dim * 2
             beamK = Self.cacheSlots(reusing: engine.cacheK, bytes: kvBytes)
             beamV = Self.cacheSlots(reusing: engine.cacheV, bytes: kvBytes)
@@ -189,6 +193,91 @@ extension Engine {
             bound.bind(e, model.buffer, offset: dec.embed, index: 4); bound.bind(e, xd, offset: 0, index: 5)
             bound.bind(e, indirectArgs, offset: 0, index: 6); bound.bytes(e, &numIndirect, length: 4, index: 7)
             bound.bind(e, bs.marginsBuf, offset: 0, index: 8); bound.bind(e, bs.isWordBuf, offset: 0, index: 9)
+            if rows == 1 {
+                e.dispatchThreadgroups(indirectBuffer: indirectArgs, indirectBufferOffset: 9 * 12, threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            } else {
+                e.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            }
+        }
+    }
+
+    /// Greedy decode steps writing exact per-token softmax probability into `bs.probsBuf[pos + 1]`.
+    func encodeStepsWithProbs(_ pass: Pass, bs: BeamState, count: Int, S: Int, firstRows: Int) {
+        let dc = cfg.decoder, DD = dc.dim
+        let qkvN = (dc.heads + 2 * dc.kv_heads) * dc.head_dim
+        var sBytes = Int32(S), eps = Float(dc.eps), maxT3Bytes = Int32(maxT3)
+        var vocabBytes = Int32(dc.vocab), numIndirect = Int32(10)
+        let selfAttnSize = MTLSize(width: dec.selfAttnThreads, height: 1, depth: 1)
+        let selfAttnOneSize = MTLSize(width: dec.selfAttnOneThreads, height: 1, depth: 1)
+        let crossAttnSize = MTLSize(width: dec.crossAttnThreads, height: 1, depth: 1)
+        var bound = BoundState()
+        for step in 0..<count {
+            let rows = step == 0 ? firstRows : 1
+            var M = Int32(rows)
+            let heads = MTLSize(width: dc.heads, height: rows, depth: 1)
+            for (li, l) in dec.layers.enumerated() {
+                if skipDecLayers.contains(li) { continue }
+                gemv(pass, "gemv qkv", l.qkv, x: xd, out: dqkv, N: qkvN, K: DD, rows: rows, norm: l.inputNorm, indirectSlot: 0, bound: &bound)
+                var e: MTLComputeCommandEncoder
+                if rows == 1 {
+                    e = pass.begin("dec_self_attn_one")
+                    if profiler != nil { bound.reset() }
+                    e.setComputePipelineState(dec.selfAttnOne)
+                } else {
+                    e = pass.begin("dec_prep")
+                    if profiler != nil { bound.reset() }
+                    e.setComputePipelineState(dec.prep)
+                }
+                bound.bind(e, dqkv, offset: 0, index: 0)
+                bound.bind(e, model.buffer, offset: l.qNorm, index: 1)
+                bound.bind(e, model.buffer, offset: l.kNorm, index: 2)
+                bound.bind(e, decCosSin, offset: 0, index: 3)
+                bound.bind(e, cacheK, offset: l.cache, index: 4)
+                bound.bind(e, cacheV, offset: l.cache, index: 5)
+                bound.bind(e, state, offset: 0, index: 6)
+                bound.bytes(e, &eps, length: 4, index: 7)
+                if rows == 1 {
+                    bound.bind(e, dah, offset: 0, index: 8)
+                    e.dispatchThreadgroups(indirectBuffer: indirectArgs, indirectBufferOffset: 1 * 12, threadsPerThreadgroup: selfAttnOneSize)
+                } else {
+                    bound.bytes(e, &M, length: 4, index: 8)
+                    e.dispatchThreadgroups(MTLSize(width: dc.heads + dc.kv_heads, height: rows, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+                    e = pass.begin("dec_self_attn")
+                    if profiler != nil { bound.reset() }
+                    e.setComputePipelineState(dec.selfAttn)
+                    bound.bind(e, dqkv, offset: 0, index: 0); bound.bind(e, cacheK, offset: l.cache, index: 1)
+                    bound.bind(e, cacheV, offset: l.cache, index: 2); bound.bind(e, dah, offset: 0, index: 3)
+                    bound.bind(e, state, offset: 0, index: 4); bound.bytes(e, &M, length: 4, index: 5)
+                    e.dispatchThreadgroups(heads, threadsPerThreadgroup: selfAttnSize)
+                }
+                gemv(pass, "gemv self.o", l.selfO, x: dah, out: xd, N: DD, K: DD, rows: rows, indirectSlot: 2, bound: &bound)
+                gemv(pass, "gemv cross.q", l.crossQ, x: xd, out: dq, N: DD, K: DD, rows: rows, norm: l.crossNorm, indirectSlot: 3, bound: &bound)
+                e = pass.begin("dec_cross_attn")
+                if profiler != nil { bound.reset() }
+                e.setComputePipelineState(dec.crossAttn)
+                bound.bind(e, dq, offset: 0, index: 0); bound.bind(e, model.buffer, offset: l.crossQNorm, index: 1)
+                bound.bind(e, crossKV, offset: l.crossKV, index: 2); bound.bind(e, dah, offset: 0, index: 3)
+                bound.bind(e, state, offset: 0, index: 4); bound.bytes(e, &sBytes, length: 4, index: 5)
+                bound.bytes(e, &eps, length: 4, index: 6); bound.bytes(e, &maxT3Bytes, length: 4, index: 7)
+                if rows == 1 {
+                    e.dispatchThreadgroups(indirectBuffer: indirectArgs, indirectBufferOffset: 4 * 12, threadsPerThreadgroup: crossAttnSize)
+                } else {
+                    e.dispatchThreadgroups(heads, threadsPerThreadgroup: crossAttnSize)
+                }
+                gemv(pass, "gemv cross.o", l.crossO, x: dah, out: xd, N: DD, K: DD, rows: rows, indirectSlot: 5, bound: &bound)
+                gemv(pass, "gemv gate-up", l.gateUp, x: xd, out: dh, N: dc.ffn, K: DD, rows: rows, norm: l.mlpNorm, indirectSlot: 6, bound: &bound)
+                gemv(pass, "gemv down", l.down, x: dh, out: xd, N: DD, K: dc.ffn, rows: rows, indirectSlot: 7, bound: &bound)
+            }
+            gemv(pass, "gemv head float", bs.headFloat, x: xd, xOffset: (rows - 1) * DD * 4, out: bs.logitsShared,
+                 N: dc.vocab, K: DD, rows: 1, norm: dec.finalNorm, indirectSlot: (rows == 1 ? 8 : -1), bound: &bound)
+            let e = pass.begin("dec_next_prob")
+            if profiler != nil { bound.reset() }
+            e.setComputePipelineState(bs.decNextProb)
+            bound.bind(e, bs.logitsShared, offset: 0, index: 0); bound.bind(e, tokens, offset: 0, index: 1)
+            bound.bind(e, state, offset: 0, index: 2); bound.bytes(e, &vocabBytes, length: 4, index: 3)
+            bound.bind(e, model.buffer, offset: dec.embed, index: 4); bound.bind(e, xd, offset: 0, index: 5)
+            bound.bind(e, indirectArgs, offset: 0, index: 6); bound.bytes(e, &numIndirect, length: 4, index: 7)
+            bound.bind(e, bs.probsBuf, offset: 0, index: 8)
             if rows == 1 {
                 e.dispatchThreadgroups(indirectBuffer: indirectArgs, indirectBufferOffset: 9 * 12, threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
             } else {

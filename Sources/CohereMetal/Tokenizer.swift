@@ -52,4 +52,60 @@ final class Detokenizer {
         if text.hasPrefix(" ") { text.removeFirst() }
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
+
+    /// Decodes token ids alongside per-token softmax probabilities into whitespace-split words with
+    /// exact geometric-mean confidence (`exp(mean(log(p)))`) per word.
+    func decodeWithWordConfidences(_ ids: [Int], probs: [Double]) -> (text: String, wordConfidences: [(text: String, confidence: Double)], meanConfidence: Double?) {
+        var bytes: [UInt8] = []
+        var byteProbs: [Double] = []
+        var logSumAll = 0.0
+        var nProbTokens = 0
+        for (idx, id) in ids.enumerated() where id >= 0 && id < pieces.count && !special.contains(id) {
+            let p = idx < probs.count ? max(1e-12, min(1.0, probs[idx])) : 1.0
+            let piece = pieces[id]
+            if !piece.isEmpty {
+                logSumAll += log(p)
+                nProbTokens += 1
+                bytes.append(contentsOf: piece)
+                byteProbs.append(contentsOf: repeatElement(p, count: piece.count))
+            }
+        }
+        let fullText = String(decoding: bytes, as: UTF8.self)
+        var wordsOut: [(text: String, confidence: Double)] = []
+        var curBytes: [UInt8] = []
+        var curLogProbs: [Double] = []
+        var lastTokenProb: Double? = nil
+        func flushWord() {
+            guard !curBytes.isEmpty else { return }
+            let w = String(decoding: curBytes, as: UTF8.self).precomposedStringWithCompatibilityMapping
+            if !w.isEmpty {
+                // Use token-level geometric mean via byte-deduped run probs
+                let gm = curLogProbs.isEmpty ? 1.0 : exp(curLogProbs.reduce(0, +) / Double(curLogProbs.count))
+                wordsOut.append((w, gm))
+            }
+            curBytes.removeAll(keepingCapacity: true)
+            curLogProbs.removeAll(keepingCapacity: true)
+            lastTokenProb = nil
+        }
+        for i in 0..<bytes.count {
+            let b = bytes[i]
+            // ASCII whitespace: space (0x20), tab (0x09), LF (0x0A), CR (0x0D)
+            if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+                flushWord()
+            } else {
+                curBytes.append(b)
+                let p = byteProbs[i]
+                if lastTokenProb == nil || lastTokenProb != p {
+                    curLogProbs.append(log(p))
+                    lastTokenProb = p
+                }
+            }
+        }
+        flushWord()
+        var trimmed = fullText
+        if trimmed.hasPrefix(" ") { trimmed.removeFirst() }
+        trimmed = trimmed.trimmingCharacters(in: .whitespacesAndNewlines)
+        let meanConf = nProbTokens > 0 ? exp(logSumAll / Double(nProbTokens)) : nil
+        return (trimmed, wordsOut, meanConf)
+    }
 }

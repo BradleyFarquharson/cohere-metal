@@ -693,15 +693,21 @@ public final class Engine {
     /// They read two encoder blocks (8 and 18 on Nano, 8 and 24 on the 2.15B model), which only the GPU encoder has, so a chunk with heads always encodes on the GPU.
     func transcribeChunk(_ audio: ArraySlice<Float>, mode: Mode, language: String, heads: AlignmentHeads? = nil) throws
         -> (String, Timing, Bool) {
+        let r = try transcribeChunkDetailed(audio, mode: mode, language: language, heads: heads, confidence: false)
+        return (r.text, r.timing, r.hitCap)
+    }
+
+    func transcribeChunkDetailed(_ audio: ArraySlice<Float>, mode: Mode, language: String,
+                                 heads: AlignmentHeads? = nil, confidence: Bool = false) throws
+        -> (text: String, timing: Timing, hitCap: Bool, wordConfidences: [(text: String, confidence: Double)], meanConfidence: Double?) {
         var timing = Timing()
         let (T, T1, T2, T3) = frames(audio.count)
-        guard T >= 2 else { return ("", timing, false) }
+        guard T >= 2 else { return ("", timing, false, [], nil) }
         if heads == nil, neural?.bucket(for: T) != nil {
-            // mel on the GPU, the encoder on the Neural Engine, then back to the GPU for everything after
             let slot = slots[0]
             let t0 = Date()
-            guard let e = try encodeNeural(audio, slot, queue: gpu.queue, profiler: profiler) else { return ("", timing, false) }
-            let d = try decode(T3: T3, cross: slot.enc, mode: mode, language: language) { _ in }
+            guard let e = try encodeNeural(audio, slot, queue: gpu.queue, profiler: profiler) else { return ("", timing, false, [], nil) }
+            let d = try decode(T3: T3, cross: slot.enc, mode: mode, language: language, confidence: confidence) { _ in }
             let crossKV = d.cb.gpuEndTime - d.cb.gpuStartTime
             timing.mel = e.copy
             timing.encoder = e.seconds - e.copy + crossKV
@@ -709,23 +715,31 @@ public final class Engine {
             timing.cpuEncode = d.cpuEncode
             timing.tokens = d.ids.count
             timing.steps = d.steps
-            return (detok.decode(d.ids), timing, d.hitCap)
+            if confidence {
+                let dec = detok.decodeWithWordConfidences(d.ids, probs: d.probs)
+                return (dec.text, timing, d.hitCap, dec.wordConfidences, dec.meanConfidence)
+            }
+            return (detok.decode(d.ids), timing, d.hitCap, [], nil)
         }
         let t0 = Date()
         audio.withUnsafeBytes { _ = memcpy(audioBuf.contents(), $0.baseAddress!, $0.count) }
-        timing.mel = Date().timeIntervalSince(t0)  // the copy; the features themselves are made on the GPU
+        timing.mel = Date().timeIntervalSince(t0)
         let t1 = Date()
-        let d = try decode(T3: T3, cross: enc, mode: mode, language: language) { pass in
+        let d = try decode(T3: T3, cross: enc, mode: mode, language: language, confidence: confidence) { pass in
             encodeMel(pass, samples: audio.count, T: T, audio: audioBuf, mel: melBuf, stats: melStats)
             encodeEncoder(pass, T: T, T1: T1, T2: T2, T3: T3, heads: heads)
             heads?.encode(pass, T: T, T3: T3, mel: melBuf, melStats: melStats)
         }
-        timing.encoder = d.cb.gpuEndTime - d.cb.gpuStartTime  // GPU time of the encoder
+        timing.encoder = d.cb.gpuEndTime - d.cb.gpuStartTime
         timing.decoder = Date().timeIntervalSince(t1) - timing.encoder
         timing.cpuEncode = d.cpuEncode
         timing.tokens = d.ids.count
         timing.steps = d.steps
-        return (detok.decode(d.ids), timing, d.hitCap)
+        if confidence {
+            let dec = detok.decodeWithWordConfidences(d.ids, probs: d.probs)
+            return (dec.text, timing, d.hitCap, dec.wordConfidences, dec.meanConfidence)
+        }
+        return (detok.decode(d.ids), timing, d.hitCap, [], nil)
     }
 
     /// Runs only mel + GPU encoder + word timestamp heads (skipping the decoder), for forced alignment of an existing transcript.
@@ -761,8 +775,10 @@ public final class Engine {
     /// in the same command buffer (the GPU encoder), then come the cross-attention keys and values, then the steps.
     /// Returns the token ids, the first command buffer, the steps encoded, the CPU time spent encoding the first, and
     /// whether the steps ran out before an end token.
-    private func decode(T3: Int, cross: MTLBuffer, mode: Mode, language: String, prefix: (Pass) throws -> Void) throws
-        -> (ids: [Int], cb: MTLCommandBuffer, steps: Int, cpuEncode: Double, hitCap: Bool) {
+    private func decode(T3: Int, cross: MTLBuffer, mode: Mode, language: String, confidence: Bool = false,
+                        prefix: (Pass) throws -> Void) throws
+        -> (ids: [Int], probs: [Double], cb: MTLCommandBuffer, steps: Int, cpuEncode: Double, hitCap: Bool) {
+        if confidence { try prepareBeamSearch() }
         // decoder state
         guard let prompt = cfg.prompts[language]?[mode.rawValue] else {
             let supported = cfg.prompts.keys.sorted().joined(separator: ", ")
@@ -795,7 +811,11 @@ public final class Engine {
             let n = min(8, maxSteps - encodedSteps)
             let cbStep = gpu.queue.makeCommandBuffer()!
             let stepPass = Pass(cbStep, profiler: profiler)
-            encodeSteps(stepPass, count: n, S: T3, firstRows: encodedSteps == 0 ? prompt.count : 1)
+            if confidence, let bs = beamState {
+                encodeStepsWithProbs(stepPass, bs: bs, count: n, S: T3, firstRows: encodedSteps == 0 ? prompt.count : 1)
+            } else {
+                encodeSteps(stepPass, count: n, S: T3, firstRows: encodedSteps == 0 ? prompt.count : 1)
+            }
             stepPass.end()
             cbStep.commit()
             inflight.append(cbStep)
@@ -804,8 +824,14 @@ public final class Engine {
         for c in inflight { c.waitUntilCompleted() }
         if let error = cb.error ?? inflight.compactMap(\.error).first { throw error }
         let count = Int(st[0]) + 2
-        let ids = (prompt.count..<min(count, maxLen)).map { Int(tok[$0]) }
-        return (ids, cb, encodedSteps, cpuEncode, st[1] == 0 && ids.count >= maxSteps)
+        let upper = min(count, maxLen)
+        let ids = (prompt.count..<upper).map { Int(tok[$0]) }
+        var probs: [Double] = []
+        if confidence, let bs = beamState {
+            let pPtr = bs.probsBuf.contents().assumingMemoryBound(to: Float.self)
+            probs = (prompt.count..<upper).map { Double(pPtr[$0]) }
+        }
+        return (ids, probs, cb, encodedSteps, cpuEncode, st[1] == 0 && ids.count >= maxSteps)
     }
 
     // MARK: - the Neural Engine path

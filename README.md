@@ -74,10 +74,11 @@ On the same M5 Pro, scored the same way and timed in one sitting, the 2.15B mode
 
 ## Smaller models
 
-Two smaller versions of Nano are opt-in; standard Nano stays the default.
+Three smaller versions of Nano are opt-in; standard Nano stays the default.
 
 - **The 8-bit model** (485 MB) stores the encoder at 8 bits and the decoder at 4. It's as accurate as standard Nano, uses about half the GPU memory, and keeps word timestamps.
 - **The 200 MB model** (210 MB) stores the encoder at 3 bits. It uses a quarter of the GPU memory. On clean speech it's as accurate as Cohere's own code; on noisy speech it makes about 1 more error in 1,000 words.
+- **The 132 MB model** stores about four in five weights in 2 bits and the rest in 3, in the decoder too. It's a seventh of standard Nano's size and as fast as the 200 MB model. It makes about 1 more error in 1,000 words than standard Nano on clean speech, and about 3 more on noisy speech. It was tuned and tested on English; other languages only had a quick check on 72 synthetic clips.
 
 LibriSpeech, clean mode, scored the same way as the table above:
 
@@ -87,13 +88,14 @@ LibriSpeech, clean mode, scored the same way as the table above:
 | cohere-metal, standard Nano | 913 MB | 965 MB | 1.82% | 3.45% |
 | **cohere-metal, 8-bit model** | **485 MB** | **512 MB** | **1.82%** | **3.47%** |
 | **cohere-metal, 200 MB model** | **210 MB** | **254 MB** | **1.84%** | 3.56% |
+| **cohere-metal, 132 MB model** | **132 MB** | **225 MB** | **1.96%** | 3.78% |
 | **200 MB model with `--beam`** | **210 MB** | **266 MB** | **1.83%** | 3.52% |
 
 - test-other is LibriSpeech's harder set: 2,939 clips, 5.3 hours of noisier, less clear speech.
-- **Speed.** On test-clean the 8-bit model ran at 431x real time, standard Nano at 397x, the 200 MB model at 377x and Cohere's PyTorch code at 62x. On an 87-second recording the 8-bit model is about as fast as standard Nano, and the 200 MB model about 5% slower. These were measured with other apps running, so treat them as rough.
-- **Load time.** 0.07 s for the 8-bit model and 0.06 s for the 200 MB one.
+- **Speed.** On test-clean the 8-bit model ran at 431x real time, standard Nano at 397x, the 200 MB model at 377x and Cohere's PyTorch code at 62x. On an 87-second recording the 8-bit model is about as fast as standard Nano, and the 200 MB model about 5% slower. In a later sitting the 132 MB model ran at 389x and the 200 MB one at 372x; on the 87-second recording they tie. These were measured with other apps running, so treat them as rough.
+- **Load time.** 0.07 s for the 8-bit model, 0.06 s for the 200 MB one and about 0.1 s for the 132 MB one, which unpacks its decoder first and needs about 32 MB more GPU memory while it does.
 - `--beam` takes a second look at words the model is unsure of, on about one clip in seven. It gains a little accuracy and costs about a quarter of the speed (about 280x on test-clean).
-- Word timestamps work with the 8-bit model, within 10 ms of standard Nano's on 2,197 of 2,199 words. The 200 MB model doesn't have them yet.
+- Word timestamps work with the 8-bit model, within 10 ms of standard Nano's on 2,197 of 2,199 words. The 200 MB and 132 MB models don't have them yet.
 - `--beam` works with standard Nano too: 1.79% on test-clean and 3.42% on test-other, a little better than Cohere's code.
 
 ### Build them
@@ -117,13 +119,29 @@ tools/build_compact.sh                            # writes ~/.cache/cohere-metal
 
 The script downloads LibriSpeech dev-clean (337 MB) the first time and takes about a minute after that. It uses 160 of those clips to see how the encoder's inputs look on real speech. dev-clean shares no speakers with the test sets above. You can pass your own manifest of clips instead.
 
-From Swift, use `CompactEngine(folder:)` in place of `Engine()`. It has the same `transcribe` call, plus `transcribeBeam`.
+For the 132 MB model, build the 200 MB one first, then:
+
+```bash
+tools/build_tiny.sh                               # writes ~/.cache/cohere-metal/nano-tiny
+.build/release/cohere-metal transcribe --compact ~/.cache/cohere-metal/nano-tiny recording.m4a
+```
+
+It also downloads LibriSpeech dev-other (314 MB) for calibration and takes about 3 minutes. `tools/build_tiny.sh 0` makes a 120 MB version, all at 2 bits (2.12% on test-clean), and `tools/build_tiny.sh all` a 175 MB one, all at 3 bits (1.88%).
+
+From Swift, use `CompactEngine(folder:)` in place of `Engine()` for either. It has the same `transcribe` call, plus `transcribeBeam`.
 
 ### How the 200 MB model is made smaller
 
 - **Encoder at 3 bits.** Each encoder weight matrix is rotated with a Walsh-Hadamard transform, which spreads out the few unusually large weights, then rounded to 3 bits in groups of 64. The rounding uses GPTQ, which makes up for each column's error in the columns still to come, guided by how the encoder's inputs look on real speech.
 - **Unpacked on the fly.** Just before each matrix multiply, a kernel unpacks that matrix into a 12 MB scratch buffer small enough to stay in the chip's cache. The multiply then runs on the same fp16 tensor-op kernels as standard Nano.
 - **Decoder at 4 bits.** Standard Nano already runs its decoder at 4 bits; here the 4-bit copy is the only one stored, and the output layer shares the token embedding's copy.
+
+### How the 132 MB model is made smaller
+
+- **2 bits a weight, 256 possible values.** Rounding to 2 bits normally leaves each weight 4 values to choose from. Here a weight's value is looked up with its own 2 bits plus those of the three weights above it in the matrix, so its neighbours' bits narrow down which 4 of 256 values it can take. The bits are chosen for a whole column at once, with a Viterbi search inside GPTQ. This is trellis-coded quantization, the idea behind [QTIP](https://arxiv.org/abs/2406.11235).
+- **Still quick to unpack.** A weight only needs bits that are already in memory, never another weight's value, so the GPU can unpack every weight at the same time.
+- **A third bit where it counts.** The all-2-bit model is run on speech next to the full one, to see which matrices would bring its next-word choices closest to the full model's for the fewest extra bytes. Those get 3 bits. The rest stay at 2.
+- **The decoder too.** Its matrices and the token embedding are stored the same way, which takes them from 51 MB to about 28. The decoder multiplies by all its weights for every token, so looking them up each time was slow. Instead the engine unpacks them once, at load, into the 4-bit layout the 200 MB model uses, and runs the same kernels.
 
 `tools/export_compact.py` can also write 2-bit and ternary (-1, 0, +1) encoders. They're smaller but noticeably less accurate: in our tests a ternary model was 121 MB and scored 2.6% on test-clean.
 
@@ -269,6 +287,8 @@ tools/reference.py      fp32 PyTorch reference over the exported weights
 tools/export_coreml.py  the optional Neural Engine encoder -> encoder.mlmodelc (see "The Neural Engine encoder")
 tools/build_compact.sh  the 200 MB model (see "Smaller models"): calibrate, then tools/export_compact.py;
                         it runs in CompactEngine.swift + Compact.metal
+tools/build_tiny.sh     the 132 MB model: trellis.py + trellis.c (coding), trellis_decoder_stats.py and trellis_mix.py
+                        (what to spend bits on), export_trellis.py (packing)
 bench/                  LibriSpeech download, runners and scoring
 ```
 

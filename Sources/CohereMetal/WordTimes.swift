@@ -7,12 +7,12 @@ import Foundation
 enum WordTimes {
     /// One chunk's words: (text, start frame, end frame) on the spectrogram frames (10 ms), and what went wrong, if
     /// anything (as transformers' `alignment_error`).
-    static func align(text: String, tokenizer: AlignmentTokenizer, heads: AlignmentHeads, T: Int, T3: Int,
+    static func align(words: [String], tokenizer: AlignmentTokenizer, heads: AlignmentHeads, T: Int, T3: Int,
                       scoreCTC: ([Int]) throws -> Void) throws
         -> (words: [(text: String, start: Int, end: Int)], error: String?)
     {
         let cfg = heads.config
-        let words = splitWords(text).map { ($0, tokenizer.labels($0)) }
+        let words = words.map { ($0, tokenizer.labels($0)) }
         let labels = words.flatMap(\.1)
         if labels.isEmpty { return ([], nil) }
         let repeats = zip(labels, labels.dropFirst()).filter { $0 == $1 }.count
@@ -71,6 +71,26 @@ enum WordTimes {
     /// NFKC; on 7,860 LibriSpeech transcripts this gives transformers' words and labels exactly.
     static func splitWords(_ text: String) -> [String] {
         text.precomposedStringWithCompatibilityMapping.split(whereSeparator: \.isWhitespace).map(String.init)
+    }
+
+    /// Whether a transcript is timed token by token instead of splitting it at spaces, as transformers decides it:
+    /// Chinese and Japanese always, and with "auto" (the model doesn't say which language it heard) a text whose
+    /// letters are mostly Chinese characters or kana.
+    static func isTimedByToken(_ text: String, language: String) -> Bool {
+        guard language == "auto" else { return language == "zh" || language == "ja" }
+        var letters = 0, unspaced = 0
+        for s in text.unicodeScalars {
+            switch s.properties.generalCategory {
+            case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter: letters += 1
+            default: continue
+            }
+            switch s.value {
+            case 0x4E00...0x9FFF, 0x3400...0x4DBF, 0x20000...0x2A6DF, 0x2A700...0x2CEAF, 0xF900...0xFAFF, 0x2F800...0x2FA1F,  // Chinese characters
+                 0x3040...0x30FF, 0x31F0...0x31FF, 0xFF66...0xFF9F: unspaced += 1  // kana
+            default: break
+            }
+        }
+        return 2 * unspaced > letters
     }
 
     static func logSigmoid(_ x: Double) -> Double { min(x, 0) - log1p(exp(-abs(x))) }
@@ -281,7 +301,7 @@ final class AlignmentTokenizer {
             .precomposedStringWithCompatibilityMapping
         if text.isEmpty { return [] }
         text = "\u{2581}" + text.replacingOccurrences(of: " ", with: "\u{2581}")
-        return bpe(text).filter { $0 != blank }
+        return encode(text).filter { $0 != blank }
     }
 
     /// `labels` for ASCII, where NFKC changes nothing, folding is lowercasing, and every character that isn't a letter,
@@ -302,12 +322,16 @@ final class AlignmentTokenizer {
         while b.first == 0x20 { b.removeFirst() }
         while b.last == 0x20 { b.removeLast() }
         if b.isEmpty { return [] }
-        return bpe("\u{2581}" + String(decoding: b, as: UTF8.self).replacingOccurrences(of: " ", with: "\u{2581}")).filter { $0 != blank }
+        return encode("\u{2581}" + String(decoding: b, as: UTF8.self).replacingOccurrences(of: " ", with: "\u{2581}")).filter { $0 != blank }
+    }
+
+    private func encode(_ text: String) -> [Int] {
+        Self.bpe(text, vocab: vocab, unk: unk) { merges[UInt64($0) << 32 | UInt64($1)] }
     }
 
     /// Byte-fallback BPE over one string (the tokenizer has no pre-tokenizer): the lowest-ranked adjacent pair is merged
-    /// first, the leftmost among equals, as tokenizers' BPE does.
-    private func bpe(_ text: String) -> [Int] {
+    /// first, the leftmost among equals, as tokenizers' BPE does. `merge`: the rank and id of two ids' merge, if any.
+    static func bpe(_ text: String, vocab: [String: Int], unk: Int?, merge: (Int, Int) -> (rank: Int, id: Int)?) -> [Int] {
         var symbols: [Int] = []
         var pendingUnk = false
         for s in text.unicodeScalars {
@@ -328,7 +352,7 @@ final class AlignmentTokenizer {
         while symbols.count > 1 {
             var best: (rank: Int, pos: Int, id: Int)?
             for i in 0..<(symbols.count - 1) {
-                if let m = merges[UInt64(symbols[i]) << 32 | UInt64(symbols[i + 1])], best == nil || m.rank < best!.rank {
+                if let m = merge(symbols[i], symbols[i + 1]), best == nil || m.rank < best!.rank {
                     best = (m.rank, i, m.id)
                 }
             }

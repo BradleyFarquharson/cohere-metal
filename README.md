@@ -271,7 +271,7 @@ One row of the CTC head that times words (`aux_ctc.heads.8`, the row for the Gre
 
 ## Limits
 
-- **Languages.** The export builds prompts for all 14 of the model's languages and `auto` (`--language de`, or `language: "de"` in Swift). Accuracy is measured on English only; German, French and Japanese were spot-checked. Word timestamps split words at spaces, so they work for every language but Chinese and Japanese, which transformers times token by token.
+- **Languages.** The export builds prompts for all 14 of the model's languages and `auto` (`--language de`, or `language: "de"` in Swift). Accuracy is measured on English only; German, French and Japanese were spot-checked. Word timestamps split words at spaces; Chinese and Japanese are timed token by token (a character or a few), as in transformers, which leaves out the characters outside the model's vocabulary (such as 馆 and 塔) where this engine times them too.
 - **Forced alignment length.** `Engine.align` aligns single clips up to 35 s directly (longer recordings should be split first).
 - **No streaming.** It transcribes whole clips. At these speeds you can re-run on the growing clip if you want live text.
 - **Measured on an M5 Pro.** Every number in this README comes from one M5 Pro. The encoder's tile sizes are tuned separately for M3 and M4 chips and for M5 chips, each with a small-GPU and a large-GPU table; contributors measured them on an M3 Ultra, M4 Pro, M5 Pro, M5 Max and M5 Ultra. `COHERE_METAL_PROFILE=apple9-compact` (or `apple9-wide`, `apple10-compact`, `apple10-wide`) overrides the detected one.

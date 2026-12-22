@@ -185,7 +185,7 @@ do {
             let result = try engine.transcribe(audio, mode: mode, language: language, timestamps: timestamps)
             let t = result.timing
             if let subtitles {
-                print(Subtitles.render(result.words, format: subtitles), terminator: "")
+                print(Subtitles.render(result.words, of: result.text, format: subtitles), terminator: "")
             } else if timestamps {
                 var json: [String: Any] = ["text": result.text,
                                            "words": result.words.map { ["text": $0.text, "start": $0.start, "end": $0.end] }]
@@ -211,7 +211,7 @@ do {
         let audio = try readAudio(parsed.audio)
         let aligned = try engine.align(audio, text: transcriptText, language: parsed.language ?? "en")
         if let subtitles {
-            print(Subtitles.render(aligned.words, format: subtitles), terminator: "")
+            print(Subtitles.render(aligned.words, of: transcriptText, format: subtitles), terminator: "")
         } else {
             var json: [String: Any] = [
                 "text": transcriptText,
@@ -630,12 +630,13 @@ func fail0(_ message: String) {
 /// Subtitles from word times: a cue ends at the end of a sentence, before a line passes 42 characters or 6 seconds,
 /// or at a pause of over a second.
 enum Subtitles {
-    static func render(_ words: [Engine.Word], format: String) -> String {
-        var cues: [[Engine.Word]] = []
-        for word in words {
+    static func render(_ words: [Engine.Word], of transcript: String, format: String) -> String {
+        var cues: [[(text: String, start: Double, end: Double)]] = []
+        for (text, word) in zip(written(words, in: transcript), words) {
+            let word = (text: text, start: word.start, end: word.end)
             if let cue = cues.last, let last = cue.last {
-                let length = cue.reduce(0) { $0 + $1.text.count + 1 } + word.text.count
-                let ended = last.text.last.map { ".?!".contains($0) } ?? false
+                let length = cue.reduce(0) { $0 + $1.text.count } + word.text.count - 1
+                let ended = last.text.last.map { ".?!。".contains($0) } ?? false
                 if !ended && length <= 42 && word.end - cue[0].start <= 6 && word.start - last.end <= 1 {
                     cues[cues.count - 1].append(word)
                     continue
@@ -652,8 +653,24 @@ enum Subtitles {
         for (i, cue) in cues.enumerated() {
             if format == "srt" { out += "\(i + 1)\n" }
             out += "\(stamp(cue[0].start)) --> \(stamp(cue.last!.end))\n"
-            out += cue.map(\.text).joined(separator: " ") + "\n\n"
+            out += cue.map(\.text).joined().trimmingCharacters(in: .whitespaces) + "\n\n"
         }
+        return out
+    }
+
+    /// Each word with a space before it if the transcript has one there, or if it is the first. Chinese and Japanese
+    /// are timed by token, without spaces or punctuation, so their words also get back the punctuation that follows.
+    private static func written(_ words: [Engine.Word], in transcript: String) -> [String] {
+        let text = transcript.precomposedStringWithCompatibilityMapping  // as the words are
+        var out: [String] = [], end = text.startIndex
+        for word in words {
+            let next = text.range(of: word.text, options: .literal, range: end..<text.endIndex) ?? end..<end
+            let gap = text[end..<next.lowerBound]
+            if !out.isEmpty { out[out.count - 1] += gap.prefix { !$0.isWhitespace } }
+            out.append((out.isEmpty || next.isEmpty || gap.contains(where: \.isWhitespace) ? " " : "") + word.text)
+            end = next.upperBound
+        }
+        if !out.isEmpty { out[out.count - 1] += text[end...].prefix { !$0.isWhitespace } }
         return out
     }
 }

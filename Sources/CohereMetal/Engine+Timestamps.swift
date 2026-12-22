@@ -12,6 +12,7 @@ extension Engine {
     public struct Transcript: Sendable {
         public let text: String
         /// Each word of `text` that has letters or digits, in order (words of punctuation alone have no time).
+        /// In Chinese and Japanese, each of the model's tokens: a character or a few, without the punctuation.
         public let words: [Word]
         public let timing: Timing
         /// CPU seconds spent aligning the words, on top of `timing.total`.
@@ -26,14 +27,11 @@ extension Engine {
     /// `transcribe(_:mode:language:)`. With them every chunk encodes on the GPU (the heads read two of its blocks, which
     /// the Neural Engine encoder doesn't give back), the same pass feeds the two small heads, and each chunk's words are
     /// aligned on the CPU. Silent chunks are skipped and looping ones decoded again as halves, as without timestamps.
-    /// Chinese and Japanese, which transformers times token by token rather than word by word, aren't supported yet.
+    /// Chinese and Japanese, written without spaces, are timed token by token (a character or a few), as in transformers.
     public func transcribe(_ audio: [Float], mode: Mode = .clean, language: String = "en", timestamps: Bool) throws -> Transcript {
         guard timestamps else {
             let (text, timing) = try transcribe(audio, mode: mode, language: language)
             return Transcript(text: text, words: [], timing: timing, alignSeconds: 0, alignmentError: nil)
-        }
-        guard language != "zh" && language != "ja" else {
-            throw EngineError.unsupported("word timestamps for '\(language)' aren't supported yet (Chinese and Japanese are timed by token).")
         }
         if alignment == nil {
             alignment = (try AlignmentHeads(gpu: gpu, model: model), try AlignmentTokenizer(folder: model.folder))
@@ -56,9 +54,6 @@ extension Engine {
     /// the model's word timestamp heads. Skips the decoder completely, so only the GPU encoder and alignment heads run.
     public func align(_ audio: [Float], text: String, language: String = "en") throws
         -> (words: [Word], timing: Timing, alignSeconds: Double, alignmentError: String?) {
-        guard language != "zh" && language != "ja" else {
-            throw EngineError.unsupported("word timestamps for '\(language)' aren't supported yet (Chinese and Japanese are timed by token).")
-        }
         let maxSamples = Int((model.config.mel.max_clip_s * 16000).rounded())
         guard audio.count <= maxSamples else {
             throw EngineError.unsupported("forced alignment supports clips up to \(Int(model.config.mel.max_clip_s)) s (got \(String(format: "%.1f", Double(audio.count) / 16000)) s)")
@@ -73,7 +68,7 @@ extension Engine {
         let (T, _, _, T3) = frames(audio.count)
         guard T >= 2 else { return ([], Timing(), 0, nil) }
         var out = Timed()
-        try timeWords(text, T: T, T3: T3, offset: 0, into: &out) { classes in
+        try timeWords(text, language: language, T: T, T3: T3, offset: 0, into: &out) { classes in
             // The transcript is already known, so both heads can run in the encoder pass.
             try encodeForAlignment(audio[...], heads: alignment!.heads, classes: classes)
         }
@@ -102,7 +97,7 @@ extension Engine {
         }
         let (T, _, _, T3) = frames(chunk.count)
         guard !text.isEmpty && T >= 2 else { return }
-        try timeWords(text, T: T, T3: T3, offset: offset, into: &out) { classes in
+        try timeWords(text, language: language, T: T, T3: T3, offset: offset, into: &out) { classes in
             // The boundary head ran with the encoder. Only the CTC rows depend on the decoded text.
             var timing = Timing()
             let submit = Date()
@@ -121,13 +116,14 @@ extension Engine {
     }
 
     /// Keep both heads in encoder time and charge only tokenization and path finding to CPU alignment.
-    private func timeWords(_ text: String, T: Int, T3: Int, offset: Int, into out: inout Timed,
+    private func timeWords(_ text: String, language: String, T: Int, T3: Int, offset: Int, into out: inout Timed,
                            scoreCTC: ([Int]) throws -> Timing) throws {
         let (heads, tokenizer) = alignment!
         let hop = model.config.mel.hop
         let start = Date()
         var gpuTime = Timing()
-        let (timed, error) = try WordTimes.align(text: text, tokenizer: tokenizer, heads: heads, T: T, T3: T3) { classes in
+        let words = WordTimes.isTimedByToken(text, language: language) ? detok.tokens(of: text) : WordTimes.splitWords(text)
+        let (timed, error) = try WordTimes.align(words: words, tokenizer: tokenizer, heads: heads, T: T, T3: T3) { classes in
             gpuTime = try scoreCTC(classes)
         }
         out.timing.add(gpuTime)

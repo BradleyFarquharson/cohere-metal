@@ -146,6 +146,25 @@ final class CohereMetalTests: XCTestCase {
         XCTAssertEqual(placed?[1].1, 15)
     }
 
+    func testChineseAndJapaneseAreTimedByToken() throws {
+        XCTAssertTrue(WordTimes.isTimedByToken("OK", language: "ja"))
+        XCTAssertFalse(WordTimes.isTimedByToken("今天", language: "en"))
+        XCTAssertTrue(WordTimes.isTimedByToken("我用 Mac 学习", language: "auto"))
+        XCTAssertFalse(WordTimes.isTimedByToken("The word 今天 means today", language: "auto"))
+        XCTAssertFalse(WordTimes.isTimedByToken("오늘은 날씨가", language: "auto"))
+        XCTAssertFalse(WordTimes.isTimedByToken("", language: "auto"))
+
+        // the lowest id merges first ("天上" before "今天"); 馆 and 塔 are outside the vocabulary, so they come as bytes
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cohere-tokens-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let pieces = (0..<256).map { String(format: "<0x%02X>", $0) } + ["\u{2581}", "今", "天", "上", "a", "b", ",", "天上", "今天", "\u{2581}a", "\u{2581}ab"]
+        try JSONSerialization.data(withJSONObject: ["pieces": pieces, "special": []]).write(to: dir.appendingPathComponent("vocab.json"))
+        let tokenizer = try Detokenizer(folder: dir)
+        XCTAssertEqual(tokenizer.tokens(of: "今天，今天上馆塔 ab\nb"), ["今天", ",", "今", "天上", "馆", "塔", "ab", "b"])
+        XCTAssertEqual(tokenizer.tokens(of: ""), [])
+    }
+
     func testLanguageSeparator() {
         XCTAssertEqual(Engine.separator("en"), " ")
         XCTAssertEqual(Engine.separator("it"), " ")

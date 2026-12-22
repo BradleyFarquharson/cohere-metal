@@ -31,6 +31,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from huggingface_hub import snapshot_download
+from safetensors import safe_open
 
 MODEL_ID = "CohereLabs/cohere-transcribe-2.0-nano"
 ALIGN = 16384
@@ -48,6 +49,22 @@ def checkpoint_snapshot(source: str) -> tuple[Path, str | None, str | None]:
     if snapshot.parent.name == "snapshots" and cache_repo.startswith("models--") and re.fullmatch(r"[0-9a-f]{40}", snapshot.name):
         return snapshot, cache_repo.removeprefix("models--").replace("--", "/"), snapshot.name
     return snapshot, None, None
+
+
+def load_dtype(snapshot: Path) -> torch.dtype:
+    """bf16 (as Cohere publishes both models) if every float weight is stored so, else fp32: neither rounds a weight."""
+    dtypes = set()
+    for file in snapshot.glob("*.safetensors"):
+        with safe_open(file, "pt") as weights:
+            dtypes |= {weights.get_slice(name).get_dtype() for name in weights.keys()}
+    return torch.bfloat16 if "BF16" in dtypes and dtypes <= {"BF16", "I64"} else torch.float32
+
+
+class Float32Reads(dict):
+    """A state dict that converts each tensor to fp32 when it is read, so the whole model never is in fp32 at once."""
+
+    def __getitem__(self, name: str) -> torch.Tensor:
+        return super().__getitem__(name).detach().float()
 
 
 def quantize_i8(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -117,9 +134,9 @@ def main() -> None:
     from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
 
     snapshot, source_repo, revision = checkpoint_snapshot(args.model_dir)
-    model = AutoModelForSpeechSeq2Seq.from_pretrained(snapshot, dtype=torch.float32).eval()
+    model = AutoModelForSpeechSeq2Seq.from_pretrained(snapshot, dtype=load_dtype(snapshot)).eval()
     processor = AutoProcessor.from_pretrained(snapshot)
-    sd = {k: v.detach().float() for k, v in model.state_dict().items()}
+    sd = Float32Reads(model.state_dict())
     enc_cfg, dec_cfg = model.config.encoder_config, model.config.decoder_config
 
     architecture = (enc_cfg.num_hidden_layers, enc_cfg.hidden_size, enc_cfg.intermediate_size, dec_cfg.num_hidden_layers)

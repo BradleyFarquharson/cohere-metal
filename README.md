@@ -94,6 +94,7 @@ LibriSpeech, clean mode, scored the same way as the table above:
 - test-other is LibriSpeech's harder set: 2,939 clips, 5.3 hours of noisier, less clear speech.
 - **Speed.** On test-clean the 8-bit model ran at 431x real time, standard Nano at 397x, the 200 MB model at 377x and Cohere's PyTorch code at 62x. On an 87-second recording the 8-bit model is about as fast as standard Nano, and the 200 MB model about 5% slower. In a later sitting the 132 MB model ran at 389x and the 200 MB one at 372x; on the 87-second recording they tie. These were measured with other apps running, so treat them as rough.
 - **Load time.** 0.07 s for the 8-bit model, 0.06 s for the 200 MB one and about 0.1 s for the 132 MB one, which unpacks its decoder first and needs about 32 MB more GPU memory while it does.
+- **Memory.** The GPU memory column includes the model file, which macOS can drop and read again when it needs the room. Without the file, the app takes about 180 MB with the 132 MB model and 134 MB with the 200 MB one, because the 132 MB model keeps an unpacked copy of its decoder.
 - `--beam` takes a second look at words the model is unsure of, on about one clip in seven. It gains a little accuracy and costs about a quarter of the speed (about 280x on test-clean).
 - Word timestamps work with the 8-bit model, within 10 ms of standard Nano's on 2,197 of 2,199 words. The 200 MB and 132 MB models don't have them yet.
 - `--beam` works with standard Nano too: 1.79% on test-clean and 3.42% on test-other, a little better than Cohere's code.
@@ -126,7 +127,7 @@ tools/build_tiny.sh                               # writes ~/.cache/cohere-metal
 .build/release/cohere-metal transcribe --compact ~/.cache/cohere-metal/nano-tiny recording.m4a
 ```
 
-It also downloads LibriSpeech dev-other (314 MB) for calibration and takes about 3 minutes. `tools/build_tiny.sh 0` makes a 120 MB version, all at 2 bits (2.12% on test-clean), and `tools/build_tiny.sh all` a 175 MB one, all at 3 bits (1.88%).
+It also downloads LibriSpeech dev-other (314 MB) for calibration and takes about 3 minutes. `tools/build_tiny.sh 0` makes a 120 MB version, all at 2 bits (2.12% on test-clean, 4.07% on test-other), and `tools/build_tiny.sh all` a 175 MB one, all at 3 bits (1.88% and 3.50%).
 
 From Swift, use `CompactEngine(folder:)` in place of `Engine()` for either. It has the same `transcribe` call, plus `transcribeBeam`.
 

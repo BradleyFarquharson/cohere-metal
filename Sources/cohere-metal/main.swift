@@ -26,6 +26,8 @@ cohere-metal: Cohere Transcribe 2.0 and Nano on the Mac's GPU.
   cohere-metal membench <audio> [--timestamps | --compact <dir>]    memory after loading and after one transcription
   cohere-metal profile <audio>         GPU time per kernel (one compute pass each, so slower than a real run)
   cohere-metal tsbench --manifest m.jsonl   time with and without --timestamps, clip by clip, alternating
+  cohere-metal draftbench --manifest m.jsonl --out r.jsonl --compact <dir>
+      Times made-up guesses (perfect, 5% wrong, nonsense) against plain transcription, and checks the words stay the same.
   cohere-metal calibrate --manifest m.jsonl --out <dir> [--limit 160]
       Records how the encoder's inputs look on real speech, for tools/export_compact.py. Used by tools/build_compact.sh.
 
@@ -435,6 +437,10 @@ do {
         for (name, us, n) in rows.prefix(30) {
             print(String(format: "  %-34@ %8.1f µs  %5.1f%%  x%d", name as NSString, us, us / total * 100, n))
         }
+
+    case "draftbench":
+        guard let manifest = option("--manifest", in: args), let output = option("--out", in: args), let dir = option("--compact", in: args) else { fail(usage) }
+        try draftBench(engine: CompactEngine(folder: URL(fileURLWithPath: dir, isDirectory: true)), manifest: manifest, output: output)
 
     case "tsbench":
         // tsbench --manifest m.jsonl: what word timestamps cost. Each clip runs without and with them back to back, the

@@ -23,8 +23,23 @@ public protocol SpeechModel: AnyObject {
                         maxBeamTokens: Int?, isCancelled: () -> Bool) throws -> Engine.BeamResult
     /// Makes what the first `transcribeBeam` call would make otherwise.
     func prepareBeamSearch() throws
+    /// The same answer as without `guess`, sooner when the guess is close to it: the `tokens` of an earlier read of the
+    /// start of the same sound, say. They come back empty from a model that has no use for a guess.
+    func transcribe(_ audio: [Float], mode: Engine.Mode, language: String, guess: [Int]) throws
+        -> (text: String, tokens: [Int], timing: Engine.Timing)
+    /// Makes what the first guess would make otherwise.
+    func prepareGuesses() throws
     /// Keeps the GPU's clocks up while someone is speaking. See `Engine.keepWarm`.
     func keepWarm() throws
+}
+
+extension SpeechModel {
+    public func transcribe(_ audio: [Float], mode: Engine.Mode, language: String, guess: [Int]) throws
+        -> (text: String, tokens: [Int], timing: Engine.Timing) {
+        let r = try transcribe(audio, mode: mode, language: language)
+        return (r.text, [], r.timing)
+    }
+    public func prepareGuesses() throws {}
 }
 
 public enum SpeechModels {

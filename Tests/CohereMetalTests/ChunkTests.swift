@@ -5,12 +5,14 @@ import XCTest
 
 /// The clip handling every model shares (Chunks.swift), with a pretend model that notes which samples it was given.
 final class ChunkTests: XCTestCase {
-    private final class FakeModel: ChunkModel {
+    final class FakeModel: ChunkModel {
         let folder = URL(fileURLWithPath: "/nowhere")
         let config: Model.Config
         let device: MTLDevice
         let gpuProfile = GPUProfile.apple9Compact
         var read: [Range<Int>] = []
+        /// The guess each `transcribe(_:mode:language:guess:)` came with. It answers with the number of reads as its token.
+        var guesses: [[Int]] = []
         /// What a chunk says, and whether the decoder ran to its cap.
         var answer: (ArraySlice<Float>) -> (String, Bool) = { _ in ("words", false) }
 
@@ -44,6 +46,12 @@ final class ChunkTests: XCTestCase {
         func prepareBeamSearch() throws {}
         func transcribe(_ audio: [Float], mode: Engine.Mode, language: String) throws -> (text: String, timing: Engine.Timing) {
             try transcribeChunks(chunks(audio), mode: mode, language: language)
+        }
+        func transcribe(_ audio: [Float], mode: Engine.Mode, language: String, guess: [Int]) throws
+            -> (text: String, tokens: [Int], timing: Engine.Timing) {
+            guesses.append(guess)
+            let r = try transcribe(audio, mode: mode, language: language)
+            return (r.text, [read.count], r.timing)
         }
         func transcribe(_ audio: [Float], mode: Engine.Mode, language: String, timestamps: Bool) throws -> Engine.Transcript { fatalError() }
         func align(_ audio: [Float], text: String, language: String) throws

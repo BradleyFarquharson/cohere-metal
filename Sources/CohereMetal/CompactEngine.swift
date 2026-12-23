@@ -839,6 +839,8 @@ public final class CompactEngine: ChunkModel {
             if let err = cb.error ?? inflight.last?.error { throw err }
             checked = st[1] == 1
             encodedSteps = Int(st[0]) + 2 - prompt.count
+            timing.guessRounds = checker.rounds
+            timing.guessedRight = checker.accepted
             if !checked {  // the checker gave up, so start over a token at a time
                 st[0] = Int32(prompt.count - 1); st[1] = 0
                 encodedSteps = 0

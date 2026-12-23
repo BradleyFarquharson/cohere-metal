@@ -528,7 +528,9 @@ do {
         let typingMode: LiveTyping.Mode = args.contains("--append") ? .appendOnly : .fix
         let model = try loadedModel().model
         _ = try model.transcribe([Float](repeating: 0.01, count: 16000), mode: mode, language: language)
+        var updateMs: [Double] = [], finishMs = 0.0  // the clip's, for livebench
         func play(_ audio: [Float], each: (Double, [LiveTyping.Edit], [String]) throws -> Void) throws -> String {
+            updateMs = []
             let live = try LiveTranscription(model, mode: mode, language: language, typing: typingMode)
             var at = 0, free = 0.0  // when the last read ended, on the speaking clock
             while at < audio.count {
@@ -539,12 +541,15 @@ do {
                     let t0 = Date()
                     let edits = try live.update()
                     // A read starts once its sound has arrived and the last read is done.
-                    free = max(free, Double(at) / 16000) + Date().timeIntervalSince(t0)
+                    let took = Date().timeIntervalSince(t0)
+                    updateMs.append(took * 1000)
+                    free = max(free, Double(at) / 16000) + took
                     if !edits.isEmpty { try each(free, edits, edits.indices.map { $0 < live.pieceEdits ? "pause" : "live" }) }
                 }
             }
             let t0 = Date()
             let (edits, text) = try live.finish()
+            finishMs = Date().timeIntervalSince(t0) * 1000
             if !edits.isEmpty { try each(max(free, Double(audio.count) / 16000) + Date().timeIntervalSince(t0), edits, edits.map { _ in "end" }) }
             return text
         }
@@ -579,7 +584,7 @@ do {
             let text = try play(audio) { t, es, kinds in for (e, k) in zip(es, kinds) { edits.append([t, e.offset, e.delete, e.insert, k]) } }
             // The whole clip read at once, with each word's time, to say how long after its end each word was typed.
             let whole = try model.transcribe(audio, mode: mode, language: language, timestamps: !(model is CompactEngine))
-            let row: [String: Any] = ["id": clip["id"] ?? "", "dur": Double(audio.count) / 16000, "edits": edits, "text": text,
+            let row: [String: Any] = ["id": clip["id"] ?? "", "dur": Double(audio.count) / 16000, "edits": edits, "text": text, "update_ms": updateMs, "finish_ms": finishMs,
                                       "whole": whole.text, "words": whole.words.map { [$0.text, $0.start, $0.end] }]
             out.write(try JSONSerialization.data(withJSONObject: row))
             out.write("\n".data(using: .utf8)!)

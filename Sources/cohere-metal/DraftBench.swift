@@ -27,22 +27,25 @@ func draftBench(engine: CompactEngine, manifest: String, output: String) throws 
         }
         return out
     }
+    func read(_ audio: [Float], _ guess: [Int]) throws -> (text: String, tokens: [Int], timing: Engine.Timing) {
+        try engine.transcribe(audio, mode: .clean, language: "en", guess: guess)
+    }
+    try engine.prepareGuesses()
     let names = ["plain", "perfect", "realistic", "nonsense"]
     var lines = Data(), total = [Double](repeating: 0, count: 4), same = [Int](repeating: 0, count: 4)
     for (n, clip) in clips.enumerated() {
         let audio = try readAudio(clip.wav)
-        let plain = try engine.transcribe(audio, guess: []).tokens
+        let plain = try read(audio, []).tokens
         let guesses = [[], plain, spoil(plain), plain.map { _ in Int.random(in: 300..<13000, using: &rng) }]
-        if n == 0 { _ = try engine.transcribe(audio, guess: [1, 2, 3, 4]) }  // makes the checker, untimed
         var row: [String: Any] = ["id": clip.id, "dur": Double(audio.count) / 16000, "tokens": plain.count]
         for j in guesses.indices {
             let k = (j + n) % guesses.count
             let t0 = DispatchTime.now().uptimeNanoseconds
-            let out = try engine.transcribe(audio, guess: guesses[k])
+            let out = try read(audio, guesses[k])
             let ms = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
             total[k] += ms
             same[k] += out.tokens == plain ? 1 : 0
-            row[names[k]] = ["ms": ms, "rounds": out.rounds, "accepted": out.accepted, "same": out.tokens == plain]
+            row[names[k]] = ["ms": ms, "rounds": out.timing.guessRounds, "accepted": out.timing.guessedRight, "same": out.tokens == plain]
         }
         lines.append(try JSONSerialization.data(withJSONObject: row)); lines.append(0x0a)
     }

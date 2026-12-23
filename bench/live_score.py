@@ -1,14 +1,15 @@
 """Scores `cohere-metal livebench` output: how soon each word was in the text box, and how often typed words were
 taken back.
 
-    live_score.py <results.jsonl>... [--refs refs.jsonl]
+    live_score.py <results.jsonl>... [--refs refs.jsonl] [--times results.jsonl]
 
 For each clip the box is rebuilt from its edits, remembering when each character went in. A word's time is when the
 last of its letters went in (its punctuation can follow with the next word); its delay is that minus the moment it
 ended in the audio, from the whole clip's word timestamps. A fix is an edit that deletes letters: every word that
 loses letters counts once, split by whether it had been in the box for more than a second, and by when the fix came:
 while the words were coming ("live"), at a pause, when a piece is read again whole ("pause"), or at the end ("end"). With --refs (prep.py's refs.jsonl) it also gives the word error
-rate of the live text and of the whole clip read at once, with score.py's normalizer.
+rate of the live text and of the whole clip read at once, with score.py's normalizer. The small models can't time
+words, so give --times a livebench output from standard Nano on the same clips to get their delays.
 """
 
 import difflib
@@ -67,6 +68,11 @@ def main() -> None:
         del args[i:i + 2]
         sys.path.insert(0, str(Path(__file__).parent))
         from score import edits as wedits, normalize
+    timed = {}
+    if "--times" in args:
+        i = args.index("--times")
+        timed = {r["id"]: r["words"] for r in map(json.loads, Path(args[i + 1]).read_text().splitlines())}
+        del args[i:i + 2]
     for path in args:
         rows = [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
         delays, words = [], 0
@@ -88,7 +94,7 @@ def main() -> None:
                 letters = [times[i + k] for k, c in enumerate(w) if c.isalnum()] or [times[i]]
                 wt.append(max(letters))
                 pos = i + len(w)
-            ts = r["words"]
+            ts = r["words"] or timed.get(r["id"], [])
             sm = difflib.SequenceMatcher(a=[plain(w) for w in finals], b=[plain(w[0]) for w in ts], autojunk=False)
             for op, i1, i2, j1, j2 in sm.get_opcodes():
                 if op == "equal":
@@ -101,8 +107,13 @@ def main() -> None:
         delays.sort()
         q = lambda p: delays[min(len(delays) - 1, int(p * len(delays)))]
         print(f"{path}: {len(rows)} clips, {words} words")
-        print(f"  in the box after the word ends: median {statistics.median(delays):.2f} s, 90% within {q(.9):.2f} s, "
-              f"95% within {q(.95):.2f} s")
+        if delays:
+            print(f"  in the box after the word ends: median {statistics.median(delays):.2f} s, 90% within {q(.9):.2f} s, "
+                  f"95% within {q(.95):.2f} s")
+        updates = [ms for r in rows for ms in r.get("update_ms", [])]
+        if updates:
+            print(f"  time per update: mean {statistics.mean(updates):.1f} ms; to finish: "
+                  f"{statistics.mean(r['finish_ms'] for r in rows):.1f} ms")
         print("  typed words changed, per 100 words: " + ", ".join(
             f"{k} {100 * n / words:.2f} (in the box over 1 s: {100 * late / words:.2f})" for k, (n, late) in count.items()))
         if nref:

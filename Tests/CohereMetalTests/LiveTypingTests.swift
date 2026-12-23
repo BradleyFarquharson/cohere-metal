@@ -86,4 +86,23 @@ final class LiveTypingTests: XCTestCase {
             XCTAssertEqual(box, b)
         }
     }
+
+    func testEachReadIsTheNextOnesGuessUntilThePieceEnds() throws {
+        let model = try ChunkTests.FakeModel()
+        let live = try LiveTranscription(model)
+        let speech = (0..<16000).map { $0 % 2 == 0 ? Float(0.3) : -0.3 }
+        live.append(speech); try live.update()
+        live.append(speech); try live.update()
+        XCTAssertEqual(model.guesses, [[], [1]])
+        XCTAssertEqual(model.read.last?.count, 32000)
+        try live.update()  // no new sound
+        XCTAssertEqual(model.read.count, 2)
+
+        live.append([Float](repeating: 0, count: 20000)); try live.update()  // a pause: the piece is read whole
+        XCTAssertEqual(model.guesses, [[], [1], [2]])
+        live.append(speech); try live.update()  // and the next one starts without a guess
+        XCTAssertEqual(model.guesses, [[], [1], [2], []])
+        XCTAssertEqual(try live.finish().text, "words words")
+        XCTAssertEqual(model.read.count, 4, "the last read already had all the sound")
+    }
 }

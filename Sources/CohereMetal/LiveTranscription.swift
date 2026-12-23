@@ -35,6 +35,8 @@ public final class LiveTranscription {
     private var samples: [Float] = []
     private var pieceStart = 0
     private var readUpTo = 0
+    /// The last read: which sound, its text, and its tokens, which are a good guess at what a longer read will say.
+    private var last: (range: Range<Int>, text: String, tokens: [Int]) = (0..<0, "", [])
     /// Loudness of each 20 ms frame of the take.
     private var levels: [Float] = []
     private var loudest: Float = 0
@@ -43,6 +45,7 @@ public final class LiveTranscription {
         guard Engine.separator(language) == " " else {
             throw EngineError.unsupported("live typing needs a language written with spaces between words, not '\(language)'")
         }
+        try model.prepareGuesses()
         self.model = model
         self.mode = mode
         self.language = language
@@ -100,10 +103,14 @@ public final class LiveTranscription {
     private var quietLevel: Float { max(1e-3, 0.08 * loudest) }
 
     private func read(_ range: Range<Int>) throws -> String {
+        if range == last.range { return last.text }
         var audio = Array(samples[range])
         // Very short sound reads badly: give the model at least a second.
         if audio.count < Self.rate { audio += [Float](repeating: 0, count: Self.rate - audio.count) }
-        return try model.transcribe(audio, mode: mode, language: language).text
+        let guess = range.lowerBound == last.range.lowerBound ? last.tokens : []
+        let r = try model.transcribe(audio, mode: mode, language: language, guess: guess)
+        last = (range, r.text, r.tokens)
+        return r.text
     }
 
     /// Where the unfinished piece ends, if it has: after speech, at the start of a pause of `pause` seconds; or, once it

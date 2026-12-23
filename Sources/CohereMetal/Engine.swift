@@ -24,11 +24,14 @@ public final class Engine: ChunkModel {
 
     public struct Timing: Sendable {
         public var mel: Double = 0, encoder: Double = 0, decoder: Double = 0, cpuEncode: Double = 0, tokens = 0, steps = 0
+        /// With a guess: how many rounds of checking it took, and how many of its tokens were right.
+        public var guessRounds = 0, guessedRight = 0
         public var total: Double { mel + encoder + decoder }
         public init() {}
         mutating func add(_ t: Timing) {
             mel += t.mel; encoder += t.encoder; decoder += t.decoder; cpuEncode += t.cpuEncode
             tokens += t.tokens; steps += t.steps
+            guessRounds += t.guessRounds; guessedRight += t.guessedRight
         }
     }
 

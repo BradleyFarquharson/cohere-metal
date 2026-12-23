@@ -198,15 +198,22 @@ extension CompactEngine {
         return draftChecker
     }
 
-    /// Transcribes one clip of at most 35 s, given a guess at its token IDs. The answer is the same as without the guess;
-    /// a good guess makes it come sooner. `rounds` and `accepted` say how the checking went.
-    public func transcribe(_ audio: [Float], guess: [Int], mode: Engine.Mode = .clean, language: String = "en") throws
-        -> (tokens: [Int], rounds: Int, accepted: Int) {
-        guard Double(audio.count) <= cfg.mel.max_clip_s * 16000 else { throw EngineError.unsupported("A guess works for one clip of at most \(Int(cfg.mel.max_clip_s)) s") }
-        guard Engine.peakAmplitude(audio[...]) >= Engine.silencePeakThreshold else { return ([], 0, 0) }
-        let r = try decodeChunk(audio[...], mode: mode, language: language, guess: guess)
-        let ids = r.ids.last == cfg.eos ? Array(r.ids.dropLast()) : r.ids
-        guard guess.count >= DraftChecker.shortest, let c = draftChecker else { return (ids, 0, 0) }
-        return (ids, c.rounds, c.accepted)
+    public func prepareGuesses() throws { _ = try checker() }
+
+    public func transcribe(_ audio: [Float], mode: Engine.Mode, language: String, guess: [Int]) throws
+        -> (text: String, tokens: [Int], timing: Engine.Timing) {
+        let chunks = chunks(audio)
+        // A guess is for one chunk.
+        guard chunks.count == 1, Engine.peakAmplitude(audio[...]) >= Engine.silencePeakThreshold else {
+            let r = try transcribeChunks(chunks, mode: mode, language: language)
+            return (r.text, [], r.timing)
+        }
+        let r = try decodeChunk(chunks[0], mode: mode, language: language, guess: guess)
+        let text = detok.decode(r.ids)
+        if needsRecovery(chunks[0], text: text, hitCap: r.hitCap, depth: 0) {
+            let halves = try recover(chunks[0], mode: mode, language: language, depth: 0, spent: r.timing)
+            return (halves.0, [], halves.1)
+        }
+        return (text, r.ids.last == cfg.eos ? r.ids.dropLast() : r.ids, r.timing)
     }
 }

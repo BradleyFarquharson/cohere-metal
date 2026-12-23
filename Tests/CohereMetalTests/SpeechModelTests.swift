@@ -55,6 +55,44 @@ final class SpeechModelTests: XCTestCase {
         }
     }
 
+    func testAGuessNeverChangesTheWords() throws {
+        let audio = try AudioLoader.load16kMono(url: speech())
+        for folder in try folders() {
+            let model = try SpeechModels.open(folder), name = folder.lastPathComponent
+            try model.prepareGuesses()
+            let text = try model.transcribe(audio, mode: .clean, language: "en").text
+            let first = try model.transcribe(audio, mode: .clean, language: "en", guess: [])
+            XCTAssertEqual(first.text, text, name)
+            XCTAssertEqual(first.tokens.isEmpty, !(model is CompactEngine), name)
+            for guess in [first.tokens, Array(first.tokens.prefix(6)), first.tokens.map { $0 + 1 }, Array(400..<440)] {
+                let r = try model.transcribe(audio, mode: .clean, language: "en", guess: guess)
+                XCTAssertEqual(r.text, text, "\(name), guess \(guess)")
+                XCTAssertEqual(r.tokens, first.tokens, "\(name), guess \(guess)")
+                if model is CompactEngine { XCTAssertGreaterThan(r.timing.guessRounds, 0, name) }
+            }
+            XCTAssertEqual(try model.transcribe([Float](repeating: 0, count: 32000), mode: .clean, language: "en", guess: first.tokens).text, "", name)
+        }
+    }
+
+    func testEveryModelTypesLive() throws {
+        let audio = try AudioLoader.load16kMono(url: speech())
+        for folder in try folders() {
+            let model = try SpeechModels.open(folder), name = folder.lastPathComponent
+            let live = try LiveTranscription(model)
+            var box = "", sizes: [Int] = []
+            for start in stride(from: 0, to: audio.count, by: 1600) {
+                live.append(Array(audio[start..<min(start + 1600, audio.count)]))
+                for edit in try live.update() { box = edit.applied(to: box) }
+                sizes.append(box.count)
+            }
+            XCTAssertGreaterThan(sizes.filter { $0 > 0 }.count, 5, "\(name): words should come while the sound does")
+            let (edits, text) = try live.finish()
+            for edit in edits { box = edit.applied(to: box) }
+            XCTAssertEqual(box, text, name)
+            XCTAssertTrue(text.lowercased().contains("quick brown fox"), "\(name): \(text)")
+        }
+    }
+
     func testTheActorRunsEveryModel() async throws {
         let audio = try AudioLoader.load16kMono(url: speech())
         for folder in try folders() {

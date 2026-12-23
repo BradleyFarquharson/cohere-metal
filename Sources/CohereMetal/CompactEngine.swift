@@ -169,6 +169,7 @@ public final class CompactEngine: ChunkModel {
     let decHead: PackedDecMat
     let decFinalNorm: Int
     var beamState: CompactBeamState?
+    var draftChecker: DraftChecker?
 
     public var skipEncLayers: Set<Int> = []
 
@@ -791,9 +792,16 @@ public final class CompactEngine: ChunkModel {
     }
 
     func transcribeChunk(_ audio: ArraySlice<Float>, mode: Engine.Mode, language: String) throws -> (String, Engine.Timing, Bool) {
+        let r = try decodeChunk(audio, mode: mode, language: language, guess: [])
+        return (detok.decode(r.ids), r.timing, r.hitCap)
+    }
+
+    /// `guess` is what the clip might say, as token IDs. It only changes how fast the answer comes (see Draft.metal).
+    func decodeChunk(_ audio: ArraySlice<Float>, mode: Engine.Mode, language: String, guess: [Int]) throws
+        -> (ids: [Int], timing: Engine.Timing, hitCap: Bool) {
         var timing = Engine.Timing()
         let T = audio.count / cfg.mel.hop
-        guard T >= 2 else { return ("", timing, false) }
+        guard T >= 2 else { return ([], timing, false) }
         let prompt = try cfg.prompt(language, mode)
         let t1 = Date()
         let (cb, T3, melTime) = encodeChunkToCrossKV(audio, prompt: prompt)
@@ -810,6 +818,38 @@ public final class CompactEngine: ChunkModel {
         let qkvN = (dc.heads + 2 * dc.kv_heads) * dc.head_dim
         var sBytes = Int32(T3), dEps = Float(dc.eps), maxT3B = Int32(maxT3)
         var numHeadPairs = Int32((dc.vocab + decHead.perGroup - 1) / decHead.perGroup), numIndirect = Int32(10)
+
+        var checked = false
+        if guess.count >= DraftChecker.shortest, let checker = try checker() {
+            checker.prepare(guess: guess, prompt: prompt.count, maxSteps: maxSteps)
+            var begun = false
+            while st[1] == 0 {
+                while inflight.count >= 2 { inflight.removeFirst().waitUntilCompleted() }
+                if st[1] != 0 { break }
+                let cbRound = gpu.queue.makeCommandBuffer()!
+                let pass = Pass(cbRound, profiler: nil)
+                if !begun { checker.encodeStart(self, pass); begun = true }
+                for _ in 0..<2 { checker.encodeRound(self, pass, frames: T3) }
+                pass.end()
+                cbRound.commit()
+                inflight.append(cbRound)
+            }
+            while inflight.count > 1 { inflight.removeFirst().waitUntilCompleted() }
+            inflight.last?.waitUntilCompleted()
+            if let err = cb.error ?? inflight.last?.error { throw err }
+            checked = st[1] == 1
+            encodedSteps = Int(st[0]) + 2 - prompt.count
+            if !checked {  // the checker gave up, so start over a token at a time
+                st[0] = Int32(prompt.count - 1); st[1] = 0
+                encodedSteps = 0
+                let cbNext = gpu.queue.makeCommandBuffer()!
+                let pass = Pass(cbNext, profiler: nil)
+                checker.encodeEmbedding(self, pass, rows: prompt.count, into: xd)
+                pass.end()
+                cbNext.commit()
+                inflight.append(cbNext)
+            }
+        }
 
         while encodedSteps < maxSteps && st[1] == 0 {
             while inflight.count >= 2 { inflight.removeFirst().waitUntilCompleted() }
@@ -889,6 +929,6 @@ public final class CompactEngine: ChunkModel {
         timing.decoder = Date().timeIntervalSince(t1) - timing.encoder
         timing.tokens = ids.count
         timing.steps = encodedSteps
-        return (detok.decode(ids), timing, st[1] == 0 && ids.count >= maxSteps)
+        return (ids, timing, ids.count >= maxSteps && (st[1] == 0 || checked && ids.last != cfg.eos))
     }
 }

@@ -15,6 +15,7 @@ cd "$(dirname "$0")/.."
 full="${COHERE_METAL_DIR:-$HOME/.cache/cohere-metal/nano}"
 out="${COHERE_METAL_COMPACT:-$HOME/.cache/cohere-metal/nano-compact}"
 work="${TMPDIR:-/tmp}/cohere-metal-calibration"
+unset COHERE_METAL_COMPACT  # calibrate would read it, and look for a finished model there
 
 [ -f "$full/weights.bin" ] || { echo "No full model in $full. Run tools/export.py first."; exit 1; }
 [ -x .build/release/cohere-metal ] || { echo "Build first: swift build -c release"; exit 1; }

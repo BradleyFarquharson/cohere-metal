@@ -233,7 +233,7 @@ Measured with `cohere-metal livebench` and `bench/live_score.py`: sound arrives 
 
 Without live typing every word waits for the end: a median 3.9 s after it was said on the dev clips. On 20 one-minute takes made from consecutive test clips with 0.3–1.2 s pauses between them, the median is 0.35 s, 90% are in within 0.90 s, and per 100 words 1.97 change while speaking, 1.17 at a pause and 0.18 at the end. Pieces are read without the words around them, which costs a little accuracy: 2.82% wrong words, against 2.67% reading 35 s at a time. Ending pieces at 0.6 s pauses was quicker (90% within 0.67 s) but less accurate (3.01% on the takes, 1.98% on the test clips); at 1.5 s, 2.58% but 5.19 changes per 100 words and 90% within 1.22 s.
 
-The small models type just as promptly. On 80 of those kinds of test clips and 8 one-minute takes, in `.fix` mode:
+The small models type just as promptly. On 80 test clips and 8 one-minute takes of the same kind, in `.fix` mode:
 
 | | Standard Nano | 200 MB model | 132 MB model |
 | --- | --- | --- | --- |
@@ -328,7 +328,7 @@ One row of the CTC head that times words (`aux_ctc.heads.8`, the row for the Gre
 
 - **Languages.** The export builds prompts for all 14 of the model's languages and `auto` (`--language de`, or `language: "de"` in Swift). Accuracy is measured on English only; German, French and Japanese were spot-checked. Word timestamps split words at spaces, so they work for every language but Chinese and Japanese, which transformers times token by token.
 - **Forced alignment length.** `Engine.align` aligns single clips up to 35 s directly (longer recordings should be split first).
-- **No streaming.** It transcribes whole clips. At these speeds you can re-run on the growing clip if you want live text.
+- **No true streaming.** The model reads whole clips. [Live typing](#live-typing) gets live text by reading the unfinished part again as it grows.
 - **Measured on an M5 Pro.** Every number in this README comes from one M5 Pro. The encoder's tile sizes are tuned separately for M3 and M4 chips and for M5 chips, each with a small-GPU and a large-GPU table; contributors measured them on an M3 Ultra, M4 Pro, M5 Pro, M5 Max and M5 Ultra. `COHERE_METAL_PROFILE=apple9-compact` (or `apple9-wide`, `apple10-compact`, `apple10-wide`) overrides the detected one.
 - **iPhone and iPad.** The package builds for iOS and iPadOS 26, and a contributor ran it on an iPhone with an A20 Pro. It hasn't been tested on other devices.
 

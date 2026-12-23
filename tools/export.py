@@ -52,7 +52,7 @@ def checkpoint_snapshot(source: str) -> tuple[Path, str | None, str | None]:
 
 
 def load_dtype(snapshot: Path) -> torch.dtype:
-    """bf16 (as Cohere publishes both models) if every float weight is stored so, else fp32: neither rounds a weight."""
+    """If all the weights are stored as bf16, as in Cohere's two models, load them as bf16. Otherwise load them as fp32."""
     dtypes = set()
     for file in snapshot.glob("*.safetensors"):
         with safe_open(file, "pt") as weights:

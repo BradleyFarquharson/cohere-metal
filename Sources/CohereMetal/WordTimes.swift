@@ -5,11 +5,11 @@ import Foundation
 /// are force-aligned on the word timestamp head's frames (torchaudio's `forced_align`, ported exactly, ties included),
 /// and a dynamic program then moves each word's start and end to the word boundary head's best 10 ms frames near them.
 enum WordTimes {
-    /// One chunk's words: (text, start frame, end frame) on the spectrogram frames (10 ms), and what went wrong, if
-    /// anything (as transformers' `alignment_error`).
+    /// One chunk's words: (place in `splitWords(text)`, text, start frame, end frame) on the spectrogram frames (10 ms),
+    /// and what went wrong, if anything (as transformers' `alignment_error`).
     static func align(text: String, tokenizer: AlignmentTokenizer, heads: AlignmentHeads, T: Int, T3: Int,
                       scoreCTC: ([Int]) throws -> Void) throws
-        -> (words: [(text: String, start: Int, end: Int)], error: String?)
+        -> (words: [(index: Int, text: String, start: Int, end: Int)], error: String?)
     {
         let cfg = heads.config
         let words = splitWords(text).map { ($0, tokenizer.labels($0)) }
@@ -35,15 +35,15 @@ enum WordTimes {
         var spans = mergeTokens(path, blank: nc - 1).map { ($0.start * step, $0.end * step) }[...]
 
         // each word: its first label's start and its last label's end (words without labels, such as punctuation, are left out)
-        var wordSpans: [(text: String, start: Int, end: Int)] = []
-        for (word, wordLabels) in words where !wordLabels.isEmpty {
+        var wordSpans: [(index: Int, text: String, start: Int, end: Int)] = []
+        for (index, (word, wordLabels)) in words.enumerated() where !wordLabels.isEmpty {
             let first = spans.first!
             spans = spans.dropFirst(wordLabels.count - 1)
-            wordSpans.append((word, first.0, spans.first!.1))
+            wordSpans.append((index, word, first.0, spans.first!.1))
             spans = spans.dropFirst()
         }
         // the head's last frame can pass the end of the audio
-        let ctcTimed = wordSpans.map { ($0.text, $0.start, min($0.end, T)) }
+        let ctcTimed = wordSpans.map { ($0.index, $0.text, $0.start, min($0.end, T)) }
 
         // log-sigmoid scores of a word starting and ending at each spectrogram frame, plus a repeated last position
         // where the last word can end
@@ -63,7 +63,7 @@ enum WordTimes {
                 + "`word_boundary_min_duration_frames=\(cfg.min_duration)` and `word_boundary_window_frames=\(cfg.window)`; "
                 + "the words keep the word timestamp head's times.")
         }
-        return (zip(wordSpans, placed).map { ($0.text, $1.0, $1.1) }, nil)
+        return (zip(wordSpans, placed).map { ($0.index, $0.text, $1.0, $1.1) }, nil)
     }
 
     /// The words to time, as transformers splits the tokenizer's normalized text: at every space (tabs and line breaks

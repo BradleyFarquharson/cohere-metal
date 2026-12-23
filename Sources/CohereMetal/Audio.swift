@@ -65,4 +65,19 @@ public enum AudioLoader {
         }
         return out
     }
+
+    /// The samples in 32-bit little-endian float 16 kHz mono PCM bytes. As in `fromPCM16`, they may start at any address,
+    /// and up to three trailing bytes are ignored.
+    public static func fromPCMFloat32(_ data: Data) -> [Float] {
+        let count = data.count / MemoryLayout<UInt32>.size
+        guard count > 0 else { return [] }
+        var out = [Float](repeating: 0, count: count)
+        data.withUnsafeBytes { raw in
+            for i in 0..<count {
+                let bits = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: i * 4, as: UInt32.self))
+                out[i] = Float(bitPattern: bits)
+            }
+        }
+        return out
+    }
 }

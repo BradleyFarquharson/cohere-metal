@@ -52,4 +52,51 @@ final class Detokenizer {
         if text.hasPrefix(" ") { text.removeFirst() }
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
+
+    /// The words of `decode(ids)`, split as `WordTimes.splitWords` splits them, each with the geometric mean of the
+    /// probabilities (`probs`, one for each id) of the tokens that spell it. None when there are no probabilities.
+    func confidences(_ ids: [Int], probs: [Float]) -> [Engine.WordConfidence] {
+        guard !probs.isEmpty else { return [] }
+        var bytes: [UInt8] = [], owners: [Int] = []  // the token each byte came from
+        for (i, id) in ids.enumerated() where id >= 0 && id < pieces.count && !special.contains(id) {
+            bytes += pieces[id]
+            owners += repeatElement(i, count: pieces[id].count)
+        }
+        // Byte tokens can spell broken UTF-8, which reads as U+FFFD in `decode`: longer or shorter than the bytes it stands for.
+        var text = "", owner: [Int] = []
+        var parser = Unicode.UTF8.ForwardParser(), rest = bytes.makeIterator(), at = 0
+        parsing: while true {
+            let scalar: Unicode.Scalar, length: Int
+            switch parser.parseScalar(from: &rest) {
+            case .valid(let encoded): (scalar, length) = (Unicode.UTF8.decode(encoded), encoded.count)
+            case .error(let count): (scalar, length) = ("\u{FFFD}", count)
+            case .emptyInput: break parsing
+            }
+            text.unicodeScalars.append(scalar)
+            owner += repeatElement(owners[at], count: UTF8.width(scalar))
+            at += length
+        }
+
+        var out: [Engine.WordConfidence] = [], word = "", tokens: [Int] = []
+        func endWord() {
+            guard !word.isEmpty else { return }
+            let mean = exp(tokens.reduce(0) { $0 + log(Double(probs[$1])) } / Double(tokens.count))
+            out += WordTimes.splitWords(word).map { .init(text: $0, confidence: mean) }
+            word = ""
+            tokens = []
+        }
+        var byte = 0
+        for character in text {
+            let end = byte + character.utf8.count
+            if character.isWhitespace {
+                endWord()
+            } else {
+                word.append(character)
+                for token in owner[byte..<end] where token != tokens.last { tokens.append(token) }
+            }
+            byte = end
+        }
+        endWord()
+        return out
+    }
 }

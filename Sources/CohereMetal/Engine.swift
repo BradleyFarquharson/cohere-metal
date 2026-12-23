@@ -549,23 +549,25 @@ public final class Engine: ChunkModel {
     }
 
     func transcribeChunk(_ audio: ArraySlice<Float>, mode: Mode, language: String) throws -> (String, Timing, Bool) {
-        try transcribeChunk(audio, mode: mode, language: language, heads: nil)
+        let r = try readChunk(audio, mode: mode, language: language)
+        return (r.text, r.timing, r.hitCap)
     }
 
-    /// One chunk's text, its timing, and whether the decoder ran to its length cap without an end token.
+    /// One chunk's text, its timing, whether the decoder ran to its length cap without an end token, and with
+    /// `confidence` how sure it was of each word.
     /// `heads`: capture the CTC input and run the boundary head. CTC scoring waits for the decoded text.
     /// They read two encoder blocks (8 and 18 on Nano, 8 and 24 on the 2.15B model), which only the GPU encoder has, so a chunk with heads always encodes on the GPU.
-    func transcribeChunk(_ audio: ArraySlice<Float>, mode: Mode, language: String, heads: AlignmentHeads?) throws
-        -> (String, Timing, Bool) {
+    func readChunk(_ audio: ArraySlice<Float>, mode: Mode, language: String, heads: AlignmentHeads? = nil, confidence: Bool = false) throws
+        -> (text: String, timing: Timing, hitCap: Bool, confidences: [WordConfidence]) {
         var timing = Timing()
         let (T, T1, T2, T3) = frames(audio.count)
-        guard T >= 2 else { return ("", timing, false) }
+        guard T >= 2 else { return ("", timing, false, []) }
         if heads == nil, neural?.bucket(for: T) != nil {
             // mel on the GPU, the encoder on the Neural Engine, then back to the GPU for everything after
             let slot = slots[0]
             let t0 = Date()
-            guard let e = try encodeNeural(audio, slot, queue: gpu.queue, profiler: profiler) else { return ("", timing, false) }
-            let d = try decode(T3: T3, cross: slot.enc, mode: mode, language: language) { _ in }
+            guard let e = try encodeNeural(audio, slot, queue: gpu.queue, profiler: profiler) else { return ("", timing, false, []) }
+            let d = try decode(T3: T3, cross: slot.enc, mode: mode, language: language, confidence: confidence) { _ in }
             let crossKV = d.cb.gpuEndTime - d.cb.gpuStartTime
             timing.mel = e.copy
             timing.encoder = e.seconds - e.copy + crossKV
@@ -573,13 +575,13 @@ public final class Engine: ChunkModel {
             timing.cpuEncode = d.cpuEncode
             timing.tokens = d.ids.count
             timing.steps = d.steps
-            return (detok.decode(d.ids), timing, d.hitCap)
+            return (detok.decode(d.ids), timing, d.hitCap, detok.confidences(d.ids, probs: d.probs))
         }
         let t0 = Date()
         audio.withUnsafeBytes { _ = memcpy(audioBuf.contents(), $0.baseAddress!, $0.count) }
         timing.mel = Date().timeIntervalSince(t0)  // the copy; the features themselves are made on the GPU
         let t1 = Date()
-        let d = try decode(T3: T3, cross: enc, mode: mode, language: language) { pass in
+        let d = try decode(T3: T3, cross: enc, mode: mode, language: language, confidence: confidence) { pass in
             encodeMel(pass, samples: audio.count, T: T, audio: audioBuf, mel: melBuf, stats: melStats)
             encodeEncoder(pass, T: T, T1: T1, T2: T2, T3: T3, heads: heads)
             heads?.encode(pass, T: T, T3: T3, mel: melBuf, melStats: melStats)
@@ -589,7 +591,7 @@ public final class Engine: ChunkModel {
         timing.cpuEncode = d.cpuEncode
         timing.tokens = d.ids.count
         timing.steps = d.steps
-        return (detok.decode(d.ids), timing, d.hitCap)
+        return (detok.decode(d.ids), timing, d.hitCap, detok.confidences(d.ids, probs: d.probs))
     }
 
     /// Runs only mel + GPU encoder + word timestamp heads (skipping the decoder), for forced alignment of an existing transcript.
@@ -623,12 +625,13 @@ public final class Engine: ChunkModel {
 
     /// The decoder over one chunk's encoder output in `cross` (T3 rows): `prefix` encodes anything that must run first
     /// in the same command buffer (the GPU encoder), then come the cross-attention keys and values, then the steps.
-    /// Returns the token ids, the first command buffer, the steps encoded, the CPU time spent encoding the first, and
-    /// whether the steps ran out before an end token.
-    private func decode(T3: Int, cross: MTLBuffer, mode: Mode, language: String, prefix: (Pass) throws -> Void) throws
-        -> (ids: [Int], cb: MTLCommandBuffer, steps: Int, cpuEncode: Double, hitCap: Bool) {
+    /// Returns the token ids, with `confidence` the softmax probability of each (otherwise none), the first command
+    /// buffer, the steps encoded, the CPU time spent encoding the first, and whether the steps ran out before an end token.
+    private func decode(T3: Int, cross: MTLBuffer, mode: Mode, language: String, confidence: Bool = false, prefix: (Pass) throws -> Void) throws
+        -> (ids: [Int], probs: [Float], cb: MTLCommandBuffer, steps: Int, cpuEncode: Double, hitCap: Bool) {
         // decoder state
         let prompt = try cfg.prompt(language, mode)
+        if confidence { try prepareBeamSearch() }
         let tok = tokens.contents().assumingMemoryBound(to: Int32.self)
         for (i, id) in prompt.enumerated() { tok[i] = Int32(id) }
         let st = state.contents().assumingMemoryBound(to: Int32.self)
@@ -656,7 +659,12 @@ public final class Engine: ChunkModel {
             let n = min(8, maxSteps - encodedSteps)
             let cbStep = gpu.queue.makeCommandBuffer()!
             let stepPass = Pass(cbStep, profiler: profiler)
-            encodeSteps(stepPass, count: n, S: T3, firstRows: encodedSteps == 0 ? prompt.count : 1)
+            let firstRows = encodedSteps == 0 ? prompt.count : 1
+            if confidence {
+                encodeScoredSteps(stepPass, bs: beamState!, score: .probability, count: n, S: T3, firstRows: firstRows)
+            } else {
+                encodeSteps(stepPass, count: n, S: T3, firstRows: firstRows)
+            }
             stepPass.end()
             cbStep.commit()
             inflight.append(cbStep)
@@ -664,10 +672,16 @@ public final class Engine: ChunkModel {
         }
         for c in inflight { c.waitUntilCompleted() }
         if let error = cb.error ?? inflight.compactMap(\.error).first { throw error }
-        let count = Int(st[0]) + 2
-        let ids = (prompt.count..<min(count, maxLen)).map { Int(tok[$0]) }
-        return (ids, cb, encodedSteps, cpuEncode, st[1] == 0 && ids.count >= maxSteps)
+        let written = prompt.count..<Self.tokensWritten(st, maxLen: maxLen)
+        let ids = written.map { Int(tok[$0]) }
+        let probs = confidence ? Array(UnsafeBufferPointer(start: beamState!.probsBuf.contents().assumingMemoryBound(to: Float.self), count: maxLen)[written]) : []
+        return (ids, probs, cb, encodedSteps, cpuEncode, st[1] == 0 && ids.count >= maxSteps)
     }
+
+    /// The prompt and the tokens decoded after it, from the decoder state. A step that ends the text leaves the position
+    /// at the token before the one it wrote; a step that doesn't moves on to it. So when the steps run out first, the
+    /// slot after the position still holds a token of an earlier clip.
+    static func tokensWritten(_ st: UnsafePointer<Int32>, maxLen: Int) -> Int { min(Int(st[0]) + (st[1] == 0 ? 1 : 2), maxLen) }
 
     // MARK: - the Neural Engine path
 

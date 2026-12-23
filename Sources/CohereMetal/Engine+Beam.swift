@@ -18,10 +18,11 @@ extension Engine {
     final class BeamState {
         static let maxBeams = 4
         let headFloat: Mat
-        let decNextMargin: MTLComputePipelineState
+        let decNextMargin, decNextProb: MTLComputePipelineState
         let copyKVBeam: MTLComputePipelineState
         let logitsShared: MTLBuffer
         let marginsBuf: MTLBuffer
+        let probsBuf: MTLBuffer
         let isWordBuf: MTLBuffer
         let beamK: [MTLBuffer]
         let beamV: [MTLBuffer]
@@ -40,23 +41,17 @@ extension Engine {
             let dc = engine.cfg.decoder
             let K = dc.dim
             let head = engine.dec.head
-            if engine.int4Roles.contains(.head) {
-                let pipe = try gpu.pipeline("gemv_q4_r2", ints: [0: Epi.float.rawValue, 7: Int32(K / 32)],
-                                            bools: [2: true, 4: true, 5: true, 6: false])
-                let tgBytes = (16 * (K / 32 + 1) + K / 32 + 8) * 4
-                headFloat = Mat(wBuf: head.wBuf, q: head.q, s: head.s, pipeline: pipe,
-                                perGroup: 16, threads: 256, tgBytes: tgBytes,
-                                multiRow: head.multiRow, multiPerGroup: 8, multiThreads: 256)
-            } else {
-                // Same rows per threadgroup as the output layer's own kernel: the single-row decode dispatches this
-                // copy from the indirect slot that `head.perGroup` sizes.
-                let pipe = try gpu.pipeline("gemv_q8_r\(head.perGroup / 8)", ints: [0: Epi.float.rawValue],
-                                            bools: [2: true, 4: true, 6: false])
-                headFloat = Mat(wBuf: head.wBuf, q: head.q, s: head.s, pipeline: pipe,
-                                perGroup: head.perGroup, threads: 256, tgBytes: 16,
-                                multiRow: head.multiRow, multiPerGroup: 8, multiThreads: 256)
-            }
+            // The same kernel and rows per threadgroup as the output layer's own: the single-row decode dispatches this copy
+            // from the indirect slot that `head.perGroup` sizes.
+            let four = engine.int4Roles.contains(.head), r = head.perGroup / 8
+            let pipe = four
+                ? try gpu.pipeline("gemv_q4_r\(r)", ints: [0: Epi.float.rawValue, 7: Int32(K / 32)], bools: [2: true, 4: true, 5: true, 6: false])
+                : try gpu.pipeline("gemv_q8_r\(r)", ints: [0: Epi.float.rawValue], bools: [2: true, 4: true, 6: false])
+            headFloat = Mat(wBuf: head.wBuf, q: head.q, s: head.s, pipeline: pipe,
+                            perGroup: head.perGroup, threads: head.threads, tgBytes: head.tgBytes,
+                            multiRow: head.multiRow, multiPerGroup: head.multiPerGroup, multiThreads: head.multiThreads)
             decNextMargin = try gpu.pipeline("dec_next_margin")
+            decNextProb = try gpu.pipeline("dec_next_prob")
             copyKVBeam = try gpu.pipeline("copy_kv_beam")
 
             let isWord = engine.detok.wordMask(vocab: dc.vocab, eos: engine.cfg.eos)
@@ -64,6 +59,7 @@ extension Engine {
             isWordBuf = dev.makeBuffer(bytes: isWord, length: dc.vocab, options: .storageModeShared)!
             logitsShared = dev.makeBuffer(length: dc.vocab * 4, options: .storageModeShared)!
             marginsBuf = dev.makeBuffer(length: engine.maxLen * 4, options: .storageModeShared)!
+            probsBuf = dev.makeBuffer(length: engine.maxLen * 4, options: .storageModeShared)!
             let kvBytes = dc.layers * dc.kv_heads * engine.maxLen * dc.head_dim * 2
             beamK = Self.cacheSlots(reusing: engine.cacheK, bytes: kvBytes)
             beamV = Self.cacheSlots(reusing: engine.cacheV, bytes: kvBytes)
@@ -91,7 +87,12 @@ extension Engine {
                                  lengthAlpha: lengthAlpha, maxBeamTokens: maxBeamTokens, isCancelled: isCancelled)
     }
 
-    private func encodeGreedyMarginSteps(_ pass: Pass, bs: BeamState, count: Int, S: Int, firstRows: Int) {
+    /// What to note about each token `encodeScoredSteps` picks: its lead over the runner-up, in `marginsBuf`, or its
+    /// softmax probability, in `probsBuf`.
+    enum StepScore { case margin, probability }
+
+    /// Greedy decoder steps, as `encodeSteps`, that also see every token's score rather than just the best one's.
+    func encodeScoredSteps(_ pass: Pass, bs: BeamState, score: StepScore, count: Int, S: Int, firstRows: Int) {
         let dc = cfg.decoder, DD = dc.dim
         let qkvN = (dc.heads + 2 * dc.kv_heads) * dc.head_dim
         var sBytes = Int32(S), eps = Float(dc.eps), maxT3Bytes = Int32(maxT3)
@@ -159,14 +160,17 @@ extension Engine {
             }
             gemv(pass, "gemv head float", bs.headFloat, x: xd, xOffset: (rows - 1) * DD * 4, out: bs.logitsShared,
                  N: dc.vocab, K: DD, rows: 1, norm: dec.finalNorm, indirectSlot: (rows == 1 ? 8 : -1), bound: &bound)
-            let e = pass.begin("dec_next_margin")
+            let e = pass.begin(score == .margin ? "dec_next_margin" : "dec_next_prob")
             if profiler != nil { bound.reset() }
-            e.setComputePipelineState(bs.decNextMargin)
+            e.setComputePipelineState(score == .margin ? bs.decNextMargin : bs.decNextProb)
             bound.bind(e, bs.logitsShared, offset: 0, index: 0); bound.bind(e, tokens, offset: 0, index: 1)
             bound.bind(e, state, offset: 0, index: 2); bound.bytes(e, &vocabBytes, length: 4, index: 3)
             bound.bind(e, model.buffer, offset: dec.embed, index: 4); bound.bind(e, xd, offset: 0, index: 5)
             bound.bind(e, indirectArgs, offset: 0, index: 6); bound.bytes(e, &numIndirect, length: 4, index: 7)
-            bound.bind(e, bs.marginsBuf, offset: 0, index: 8); bound.bind(e, bs.isWordBuf, offset: 0, index: 9)
+            switch score {
+            case .margin: bound.bind(e, bs.marginsBuf, offset: 0, index: 8); bound.bind(e, bs.isWordBuf, offset: 0, index: 9)
+            case .probability: bound.bind(e, bs.probsBuf, offset: 0, index: 8)
+            }
             if rows == 1 {
                 e.dispatchThreadgroups(indirectBuffer: indirectArgs, indirectBufferOffset: 9 * 12, threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
             } else {
@@ -301,7 +305,7 @@ extension Engine {
             let n = min(8, maxSteps - encodedSteps)
             let cbStep = gpu.queue.makeCommandBuffer()!
             let sp = Pass(cbStep, profiler: profiler)
-            encodeGreedyMarginSteps(sp, bs: bs, count: n, S: T3, firstRows: encodedSteps == 0 ? prompt.count : 1)
+            encodeScoredSteps(sp, bs: bs, score: .margin, count: n, S: T3, firstRows: encodedSteps == 0 ? prompt.count : 1)
             sp.end()
             cbStep.commit()
             inflight.append(cbStep)
@@ -311,8 +315,7 @@ extension Engine {
         if let err = cb.error ?? inflight.compactMap(\.error).first { throw err }
         if cancelled { throw CancellationError() }
 
-        let count = Int(st[0]) + 2
-        let greedyIds = (prompt.count..<min(count, maxLen)).map { Int(tok[$0]) }
+        let greedyIds = (prompt.count..<Engine.tokensWritten(st, maxLen: maxLen)).map { Int(tok[$0]) }
         let greedyText = detok.decode(greedyIds)
         let minMargin = mPtr[0]
         timing.encoder = cb.gpuEndTime - cb.gpuStartTime

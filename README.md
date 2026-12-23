@@ -196,10 +196,10 @@ curl -s -X POST http://127.0.0.1:8080/v1/audio/transcriptions -F file=@recording
 curl -s -X POST http://127.0.0.1:8080/v1/audio/align -F file=@clip.wav -F text="Known transcript."
 ```
 
-- **Endpoints.** `GET /health` names the model, chip and GPU profile. `POST /v1/warmup` wakes the GPU clocks after idle (see "Latency after idle"). `POST /v1/audio/transcriptions` takes a multipart `file` plus optional `language`, `mode` (`clean` or `verbatim`) and `timestamps`; it answers with `text`, `timing_ms`, and `words` when asked. `POST /v1/audio/align` takes a `file` and its `text`.
-- **Audio.** Anything macOS can decode, sent as a multipart file or as the raw request body. Raw 16 kHz mono PCM, as signed 16-bit little-endian samples, works with `Content-Type: audio/pcm`, up to 64 MiB per request (about 35 minutes of 16 kHz mono WAV).
+- **Endpoints.** `GET /health` names the model, chip and GPU profile. `POST /v1/warmup` wakes the GPU clocks after idle (see "Latency after idle"). `POST /v1/audio/transcriptions` takes a multipart `file` plus optional `language`, `mode` (`clean` or `verbatim`), `timestamps` and `confidence`; it answers with `text`, `timing_ms`, and `words` when asked. With `confidence=true` it adds `word_confidences` and `mean_confidence`, and a `confidence` to each of `words`: 0 to 1, how sure the model was, not a calibrated chance of being right. `POST /v1/audio/align` takes a `file` and its `text`.
+- **Audio.** Anything macOS can decode, sent as a multipart file or as the raw request body. Raw 16 kHz mono PCM, as signed 16-bit little-endian samples, works with `Content-Type: audio/pcm`, and as 32-bit little-endian floats (a numpy `float32` array's bytes) with `Content-Type: audio/pcm-f32`; for a multipart file, add `?format=pcm16` or `?format=pcmf32` to the address. A request can hold up to 256 MiB: about 140 minutes of 16-bit samples, or 70 of floats.
 - **Errors.** A failed request answers `{"error": ...}` with a status that says whose fault it was: `400` for a malformed request or audio that can't be decoded, `422` when the engine works but can't do the job as asked (a language the bundle wasn't exported with, word times from an export without the timestamp heads, a clip too long to align), and `500` when the engine or GPU failed.
-- **Models.** Add `--compact <dir>` to serve the 200 MB or 132 MB model. Those answer `422` to requests for word times.
+- **Models.** Add `--compact <dir>` to serve the 200 MB or 132 MB model. Those answer `422` to requests for word times or confidence.
 - **Scope.** It listens on 127.0.0.1 by default and handles one request at a time, the same as one `Engine`. It refuses requests that come from web pages, but it has no authentication, so only bind it to another address on a network you trust.
 
 ## Live typing
@@ -258,6 +258,10 @@ The model times every word itself, at 10 ms resolution, with two small heads on 
 ```swift
 let result = try engine.transcribe(samples, timestamps: true)
 for word in result.words { print(word.text, word.start, word.end) }  // seconds from the start of the audio
+
+// How sure the model was of each word, 0 to 1, with or without the times (not on the small models yet):
+let scored = try engine.transcribe(samples, confidence: true)
+for word in scored.wordConfidences where word.confidence < 0.6 { print("check:", word.text) }
 
 // Or force-align an existing transcript directly (encoder + alignment heads only):
 let aligned = try engine.align(samples, text: "Known transcript.", language: "en")

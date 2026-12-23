@@ -246,8 +246,7 @@ extension CompactEngine {
         if let err = cb.error ?? inflight.compactMap(\.error).first { throw err }
         if cancelled { throw CancellationError() }
 
-        let count = Int(st[0]) + 2
-        let endIdx = min(count, maxLen)
+        let endIdx = Engine.tokensWritten(st, maxLen: maxLen)
         let greedyIds = (prompt.count..<endIdx).map { Int(tok[$0]) }
         let greedyText = detok.decode(greedyIds)
         var minMargin: Float = 1e9

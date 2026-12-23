@@ -480,7 +480,7 @@ public final class CompactEngine: ChunkModel {
     public func transcribe(_ audio: [Float], mode: Engine.Mode = .clean, language: String = "en", timestamps: Bool) throws -> Engine.Transcript {
         guard !timestamps else { throw Self.noWordTimes }
         let (text, timing) = try transcribe(audio, mode: mode, language: language)
-        return Engine.Transcript(text: text, words: [], timing: timing, alignSeconds: 0, alignmentError: nil)
+        return Engine.Transcript(text: text, words: [], wordConfidences: [], timing: timing, alignSeconds: 0, alignmentError: nil)
     }
 
     public func align(_ audio: [Float], text: String, language: String = "en") throws
@@ -925,8 +925,7 @@ public final class CompactEngine: ChunkModel {
         }
         for c in inflight { c.waitUntilCompleted() }
         if let err = cb.error ?? inflight.compactMap(\.error).first { throw err }
-        let count = Int(st[0]) + 2
-        let ids = (prompt.count..<min(count, maxLen)).map { Int(tok[$0]) }
+        let ids = (prompt.count..<Engine.tokensWritten(st, maxLen: maxLen)).map { Int(tok[$0]) }
         timing.encoder = cb.gpuEndTime - cb.gpuStartTime
         timing.decoder = Date().timeIntervalSince(t1) - timing.encoder
         timing.tokens = ids.count

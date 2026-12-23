@@ -15,6 +15,9 @@ public protocol SpeechModel: AnyObject {
     /// The same, with each word's times when `timestamps` is set. A model that can't time words throws
     /// `EngineError.unsupported`, here and in `align`.
     func transcribe(_ audio: [Float], mode: Engine.Mode, language: String, timestamps: Bool) throws -> Engine.Transcript
+    /// The same, with how sure the model was of each word when `confidence` is set. A model that can't tell throws
+    /// `EngineError.unsupported`.
+    func transcribe(_ audio: [Float], mode: Engine.Mode, language: String, timestamps: Bool, confidence: Bool) throws -> Engine.Transcript
     /// Times the words of a transcript you already have.
     func align(_ audio: [Float], text: String, language: String) throws
         -> (words: [Engine.Word], timing: Engine.Timing, alignSeconds: Double, alignmentError: String?)
@@ -34,6 +37,12 @@ public protocol SpeechModel: AnyObject {
 }
 
 extension SpeechModel {
+    public func transcribe(_ audio: [Float], mode: Engine.Mode, language: String, timestamps: Bool, confidence: Bool) throws -> Engine.Transcript {
+        guard !confidence else {
+            throw EngineError.unsupported("the small models can't score words yet; use the standard Nano, 8-bit or 2.15B model")
+        }
+        return try transcribe(audio, mode: mode, language: language, timestamps: timestamps)
+    }
     public func transcribe(_ audio: [Float], mode: Engine.Mode, language: String, guess: [Int]) throws
         -> (text: String, tokens: [Int], timing: Engine.Timing) {
         let r = try transcribe(audio, mode: mode, language: language)

@@ -5,7 +5,7 @@ import Metal
 /// Runs the smaller models that tools/build_compact.sh and tools/build_tiny.sh make: `weights.compact.bin` + `compact.json`.
 /// Encoder matrices are unpacked just before each multiply. See "Smaller models" in the README for sizes and GPU memory.
 /// Opt-in via `--compact <dir>` or `COHERE_METAL_COMPACT=<dir>`; never alters the default FP16 `Engine` path.
-public final class CompactEngine {
+public final class CompactEngine: ChunkModel {
     public struct Entry: Decodable {
         let offset: Int
         let scales_offset: Int?
@@ -137,9 +137,11 @@ public final class CompactEngine {
 
     let gpu: GPU
     public var device: MTLDevice { gpu.device }
+    public var gpuProfile: GPUProfile { gpu.profile }
     public let cfg: Model.Config
+    public var config: Model.Config { cfg }
     public let weightsBytes: Int
-    let folder: URL
+    public let folder: URL
     let buffer: MTLBuffer
     let entries: [String: Entry]
     let detok: Detokenizer
@@ -167,6 +169,7 @@ public final class CompactEngine {
     let decHead: PackedDecMat
     let decFinalNorm: Int
     var beamState: CompactBeamState?
+    var draftChecker: DraftChecker?
 
     public var skipEncLayers: Set<Int> = []
 
@@ -469,30 +472,26 @@ public final class CompactEngine {
     }
 
     public func transcribe(_ audio: [Float], mode: Engine.Mode = .clean, language: String = "en") throws -> (text: String, timing: Engine.Timing) {
-        let limit = Int((cfg.mel.max_clip_s - cfg.mel.overlap_s) * 16000)
-        let chunks = audio.count <= limit ? [audio[...]] : Engine.split(audio, config: cfg.mel)
-        var timing = Engine.Timing()
-        var texts: [String] = []
-        for chunk in chunks {
-            let (text, t) = try transcribeGuarded(chunk, mode: mode, language: language, depth: 0)
-            timing.add(t)
-            if !text.isEmpty { texts.append(text) }
-        }
-        return (texts.joined(separator: Engine.separator(language)), timing)
+        try transcribeChunks(chunks(audio), mode: mode, language: language)
     }
 
-    private func transcribeGuarded(_ chunk: ArraySlice<Float>, mode: Engine.Mode, language: String, depth: Int) throws -> (String, Engine.Timing) {
-        guard Engine.peakAmplitude(chunk) >= Engine.silencePeakThreshold else { return ("", Engine.Timing()) }
-        let (text, t, hitCap) = try transcribeChunk(chunk, mode: mode, language: language)
-        if (hitCap || (!text.isEmpty && Engine.hasLoop(text))) && depth < 2 && chunk.count >= 8 * 16000 {
-            let cut = Engine.quietMidpoint(chunk, win: cfg.mel.min_energy_window)
-            let (lt, ltm) = try transcribeGuarded(chunk[chunk.startIndex..<cut], mode: mode, language: language, depth: depth + 1)
-            let (rt, rtm) = try transcribeGuarded(chunk[cut..<chunk.endIndex], mode: mode, language: language, depth: depth + 1)
-            var tot = t; tot.add(ltm); tot.add(rtm); tot.tokens = ltm.tokens + rtm.tokens
-            return ([lt, rt].filter { !$0.isEmpty }.joined(separator: Engine.separator(language)), tot)
-        }
-        return (text, t)
+    /// As `transcribe(_:mode:language:)`. With `timestamps` it throws `EngineError.unsupported`: these models leave out
+    /// the word timestamp heads.
+    public func transcribe(_ audio: [Float], mode: Engine.Mode = .clean, language: String = "en", timestamps: Bool) throws -> Engine.Transcript {
+        guard !timestamps else { throw Self.noWordTimes }
+        let (text, timing) = try transcribe(audio, mode: mode, language: language)
+        return Engine.Transcript(text: text, words: [], timing: timing, alignSeconds: 0, alignmentError: nil)
     }
+
+    public func align(_ audio: [Float], text: String, language: String = "en") throws
+        -> (words: [Engine.Word], timing: Engine.Timing, alignSeconds: Double, alignmentError: String?) {
+        throw Self.noWordTimes
+    }
+
+    private static let noWordTimes = EngineError.unsupported("the small models can't time words; use the standard Nano, 8-bit or 2.15B model")
+
+    /// As `Engine.keepWarm`.
+    public func keepWarm() throws { try transcribeSilence() }
 
     private func gemmNF(_ pass: Pass, _ mat: PackedGemmMat, x: (MTLBuffer, Int), out: (MTLBuffer, Int), M: Int, N: Int, K: Int, scale: Float = 1) {
         // 1. Unpack into the reusable 12 MiB fp16 scratch buffer
@@ -792,11 +791,18 @@ public final class CompactEngine {
         return (cb, T3, melTime)
     }
 
-    private func transcribeChunk(_ audio: ArraySlice<Float>, mode: Engine.Mode, language: String) throws -> (String, Engine.Timing, Bool) {
+    func transcribeChunk(_ audio: ArraySlice<Float>, mode: Engine.Mode, language: String) throws -> (String, Engine.Timing, Bool) {
+        let r = try decodeChunk(audio, mode: mode, language: language, guess: [])
+        return (detok.decode(r.ids), r.timing, r.hitCap)
+    }
+
+    /// `guess` is what the clip might say, as token IDs. It only changes how fast the answer comes (see Draft.metal).
+    func decodeChunk(_ audio: ArraySlice<Float>, mode: Engine.Mode, language: String, guess: [Int]) throws
+        -> (ids: [Int], timing: Engine.Timing, hitCap: Bool) {
         var timing = Engine.Timing()
         let T = audio.count / cfg.mel.hop
-        guard T >= 2 else { return ("", timing, false) }
-        guard let prompt = cfg.prompts[language]?[mode.rawValue] else { throw EngineError.badModel("unsupported lang \(language)") }
+        guard T >= 2 else { return ([], timing, false) }
+        let prompt = try cfg.prompt(language, mode)
         let t1 = Date()
         let (cb, T3, melTime) = encodeChunkToCrossKV(audio, prompt: prompt)
         timing.mel = melTime
@@ -812,6 +818,40 @@ public final class CompactEngine {
         let qkvN = (dc.heads + 2 * dc.kv_heads) * dc.head_dim
         var sBytes = Int32(T3), dEps = Float(dc.eps), maxT3B = Int32(maxT3)
         var numHeadPairs = Int32((dc.vocab + decHead.perGroup - 1) / decHead.perGroup), numIndirect = Int32(10)
+
+        var checked = false
+        if guess.count >= DraftChecker.shortest, let checker = try checker() {
+            checker.prepare(guess: guess, prompt: prompt.count, maxSteps: maxSteps)
+            var begun = false
+            while st[1] == 0 {
+                while inflight.count >= 2 { inflight.removeFirst().waitUntilCompleted() }
+                if st[1] != 0 { break }
+                let cbRound = gpu.queue.makeCommandBuffer()!
+                let pass = Pass(cbRound, profiler: nil)
+                if !begun { checker.encodeStart(self, pass); begun = true }
+                for _ in 0..<2 { checker.encodeRound(self, pass, frames: T3) }
+                pass.end()
+                cbRound.commit()
+                inflight.append(cbRound)
+            }
+            while inflight.count > 1 { inflight.removeFirst().waitUntilCompleted() }
+            inflight.last?.waitUntilCompleted()
+            if let err = cb.error ?? inflight.last?.error { throw err }
+            checked = st[1] == 1
+            encodedSteps = Int(st[0]) + 2 - prompt.count
+            timing.guessRounds = checker.rounds
+            timing.guessedRight = checker.accepted
+            if !checked {  // the checker gave up, so start over a token at a time
+                st[0] = Int32(prompt.count - 1); st[1] = 0
+                encodedSteps = 0
+                let cbNext = gpu.queue.makeCommandBuffer()!
+                let pass = Pass(cbNext, profiler: nil)
+                checker.encodeEmbedding(self, pass, rows: prompt.count, into: xd)
+                pass.end()
+                cbNext.commit()
+                inflight.append(cbNext)
+            }
+        }
 
         while encodedSteps < maxSteps && st[1] == 0 {
             while inflight.count >= 2 { inflight.removeFirst().waitUntilCompleted() }
@@ -891,6 +931,6 @@ public final class CompactEngine {
         timing.decoder = Date().timeIntervalSince(t1) - timing.encoder
         timing.tokens = ids.count
         timing.steps = encodedSteps
-        return (detok.decode(ids), timing, st[1] == 0 && ids.count >= maxSteps)
+        return (ids, timing, ids.count >= maxSteps && (st[1] == 0 || checked && ids.last != cfg.eos))
     }
 }

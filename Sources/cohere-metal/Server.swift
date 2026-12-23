@@ -3,13 +3,13 @@ import Darwin
 import Foundation
 
 /// Minimal zero-dependency HTTP/1.1 transcription server (`cohere-metal serve`).
-/// Keeps one `Engine` loaded on the GPU so each request skips the model load. Requests are handled one at a time.
+/// Keeps one model loaded on the GPU so each request skips the model load. Requests are handled one at a time.
 enum HTTPServer {
     static let maxBodyBytes = 64 * 1024 * 1024  // 64 MiB
     static let requestSeconds = 60.0             // to receive one whole request, headers and body
     static let headerSeconds = 5.0               // to receive its headers: a silent connection holds up every other
 
-    static func run(engine: Engine, host: String, port: UInt16, defaultLanguage: String, defaultMode: Engine.Mode) throws -> Never {
+    static func run(engine: any SpeechModel, host: String, port: UInt16, defaultLanguage: String, defaultMode: Engine.Mode) throws -> Never {
         signal(SIGPIPE, SIG_IGN)
         signal(SIGINT) { _ in _exit(0) }
         signal(SIGTERM) { _ in _exit(0) }
@@ -49,7 +49,7 @@ enum HTTPServer {
                           userInfo: [NSLocalizedDescriptionKey: "listen() failed: \(String(cString: strerror(err)))"])
         }
 
-        print("cohere-metal serving \(engine.model.config.model) on http://\(bindHost):\(port) [profile=\(engine.gpuProfile.rawValue), device=\(engine.device.name)]")
+        print("cohere-metal serving \(engine.config.model) on http://\(bindHost):\(port) [profile=\(engine.gpuProfile.rawValue), device=\(engine.device.name)]")
         fflush(stdout)
 
         while true {
@@ -81,7 +81,7 @@ enum HTTPServer {
         let body: Data
     }
 
-    private static func handleConnection(fd: Int32, loopback: Bool, engine: Engine, defaultLanguage: String, defaultMode: Engine.Mode) {
+    private static func handleConnection(fd: Int32, loopback: Bool, engine: any SpeechModel, defaultLanguage: String, defaultMode: Engine.Mode) {
         guard let req = readRequest(fd: fd) else { return }
         if let refusal = webPageRefusal(req.headers, loopback: loopback) {
             sendError(fd: fd, status: 403, message: refusal)
@@ -91,7 +91,7 @@ enum HTTPServer {
         case ("GET", "/health"):
             sendJSON(fd: fd, status: 200, object: [
                 "status": "ok",
-                "model": engine.model.config.model,
+                "model": engine.config.model,
                 "gpu_profile": engine.gpuProfile.rawValue,
                 "device": engine.device.name,
             ])
@@ -134,7 +134,7 @@ enum HTTPServer {
         return host == "localhost" || host.hasPrefix("127.") && inet_addr(host) != INADDR_NONE ? nil : "unknown host '\(host)'"
     }
 
-    private static func handleTranscribe(fd: Int32, req: Request, engine: Engine, defaultLanguage: String, defaultMode: Engine.Mode) {
+    private static func handleTranscribe(fd: Int32, req: Request, engine: any SpeechModel, defaultLanguage: String, defaultMode: Engine.Mode) {
         do {
             var lang = nonBlank(req.query["language"])?.lowercased() ?? defaultLanguage
             var modeText = nonBlank(req.query["mode"])
@@ -205,7 +205,7 @@ enum HTTPServer {
         }
     }
 
-    private static func handleAlign(fd: Int32, req: Request, engine: Engine, defaultLanguage: String) {
+    private static func handleAlign(fd: Int32, req: Request, engine: any SpeechModel, defaultLanguage: String) {
         do {
             var lang = nonBlank(req.query["language"])?.lowercased() ?? defaultLanguage
             var text = req.query["text"] ?? ""

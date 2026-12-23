@@ -772,6 +772,71 @@ kernel void dequant_q3bp_to_f16(device const uint *codes [[buffer(0)]],
     }
 }
 
+// Trellis-coded weights (tools/trellis.py), 2 or 3 bits each. A weight's value is looked up with 8 bits: its own, and
+// those of the weights above it in the same column (3 rows up at 2 bits, 2 at 3 bits). They are all in the file already,
+// so every row can be unpacked on its own. Above the first row there are zeros.
+//   codes   per 64 weights: 4 words with the low 2 bits, 16 weights to a word; at 3 bits, 2 more words with the third bit
+//   scales  one signed byte per 64 weights: log2 of the scale, in eighths
+//   book    256 values
+inline float trellis_scale(device const char *scales, uint g) {
+    return exp2(float(scales[g]) * 0.125f);
+}
+
+template <int BITS>
+inline half4x4 trellis16(device const uint *codes, constant half *book, uint g, uint qtr, uint per, uint row) {
+    uchar4 b[4];  // b[m] holds the windows of weights m, m + 4, m + 8 and m + 12
+    if (BITS == 2) {
+        const uint at = g * 4 + qtr, up = per * 4;
+        const uint w0 = codes[at];
+        const uint w1 = row > 0 ? codes[at - up] : 0u;
+        const uint w2 = row > 1 ? codes[at - 2 * up] : 0u;
+        const uint w3 = row > 2 ? codes[at - 3 * up] : 0u;
+        const uint even01 = (w0 & 0x33333333u) | ((w1 & 0x33333333u) << 2), odd01 = ((w0 >> 2) & 0x33333333u) | (w1 & 0xCCCCCCCCu);
+        const uint even23 = (w2 & 0x33333333u) | ((w3 & 0x33333333u) << 2), odd23 = ((w2 >> 2) & 0x33333333u) | (w3 & 0xCCCCCCCCu);
+        b[0] = as_type<uchar4>((even01 & 0x0F0F0F0Fu) | ((even23 & 0x0F0F0F0Fu) << 4));
+        b[1] = as_type<uchar4>((odd01 & 0x0F0F0F0Fu) | ((odd23 & 0x0F0F0F0Fu) << 4));
+        b[2] = as_type<uchar4>(((even01 >> 4) & 0x0F0F0F0Fu) | (even23 & 0xF0F0F0F0u));
+        b[3] = as_type<uchar4>(((odd01 >> 4) & 0x0F0F0F0Fu) | (odd23 & 0xF0F0F0F0u));
+    } else {
+        const uint at = g * 6, up = per * 6, hi = 4 + (qtr >> 1), sh = (qtr & 1) * 4;
+        const uint l0 = codes[at + qtr], h0 = codes[at + hi] >> sh;
+        const uint l1 = row > 0 ? codes[at - up + qtr] : 0u, h1 = row > 0 ? codes[at - up + hi] >> sh : 0u;
+        const uint l2 = row > 1 ? codes[at - 2 * up + qtr] : 0u;
+        _Pragma("unroll")
+        for (uint m = 0; m < 4; ++m)
+            b[m] = as_type<uchar4>(((l0 >> (2 * m)) & 0x03030303u) | (((h0 >> m) & 0x01010101u) << 2)
+                                   | (((l1 >> (2 * m)) & 0x03030303u) << 3) | (((h1 >> m) & 0x01010101u) << 5)
+                                   | (((l2 >> (2 * m)) & 0x03030303u) << 6));
+    }
+    half4x4 v;
+    _Pragma("unroll")
+    for (int j = 0; j < 4; ++j) v[j] = half4(book[b[0][j]], book[b[1][j]], book[b[2][j]], book[b[3][j]]);
+    return v;
+}
+
+template <int BITS>
+kernel void dequant_tr_to_f16(device const uint *codes [[buffer(0)]],
+                              device const char *scales [[buffer(1)]],
+                              device half *out [[buffer(2)]],
+                              constant int2 &dims [[buffer(3)]],         // groups, groups per row
+                              constant half *book [[buffer(4)]],
+                              uint gid [[thread_position_in_grid]])
+{
+    const uint g = gid >> 2, qtr = gid & 3, per = uint(dims.y);
+    if (int(g) >= dims.x) return;
+    const uint row = g / per;
+    half4x4 v = trellis16<BITS>(codes, book, g, qtr, per, row);
+    const half s = half(trellis_scale(scales, g));
+    device half4 *dst = (device half4 *)(out + size_t(g) * 64 + qtr * 16);
+    _Pragma("unroll")
+    for (int j = 0; j < 4; ++j) dst[j] = v[j] * s;
+}
+
+template [[host_name("dequant_tr2_to_f16")]] kernel void dequant_tr_to_f16<2>(
+    device const uint *, device const char *, device half *, constant int2 &, constant half *, uint);
+template [[host_name("dequant_tr3_to_f16")]] kernel void dequant_tr_to_f16<3>(
+    device const uint *, device const char *, device half *, constant int2 &, constant half *, uint);
+
 // Fused H32-unrotating micro-dequantization (1 simdgroup = 32 lanes per 64-weight group):
 // Unrotates W' * H32 in registers while overlapped with matmul2d, eliminating ALL 99 h32Inplace dispatches!
 kernel void dequant_q3bp_h32_to_f16(device const uint *codes [[buffer(0)]],

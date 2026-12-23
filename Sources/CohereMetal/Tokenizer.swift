@@ -53,59 +53,50 @@ final class Detokenizer {
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Decodes token ids alongside per-token softmax probabilities into whitespace-split words with
-    /// exact geometric-mean confidence (`exp(mean(log(p)))`) per word.
-    func decodeWithWordConfidences(_ ids: [Int], probs: [Double]) -> (text: String, wordConfidences: [(text: String, confidence: Double)], meanConfidence: Double?) {
-        var bytes: [UInt8] = []
-        var byteProbs: [Double] = []
-        var logSumAll = 0.0
-        var nProbTokens = 0
-        for (idx, id) in ids.enumerated() where id >= 0 && id < pieces.count && !special.contains(id) {
-            let p = idx < probs.count ? max(1e-12, min(1.0, probs[idx])) : 1.0
-            let piece = pieces[id]
-            if !piece.isEmpty {
-                logSumAll += log(p)
-                nProbTokens += 1
-                bytes.append(contentsOf: piece)
-                byteProbs.append(contentsOf: repeatElement(p, count: piece.count))
-            }
+    /// The words of `decode(ids)`, split as `WordTimes.splitWords` splits them, each with the geometric mean of the
+    /// probabilities (`probs`, one for each id) of the tokens that spell it. None when there are no probabilities.
+    func confidences(_ ids: [Int], probs: [Float]) -> [Engine.WordConfidence] {
+        guard !probs.isEmpty else { return [] }
+        var bytes: [UInt8] = [], owners: [Int] = []  // the token each byte came from
+        for (i, id) in ids.enumerated() where id >= 0 && id < pieces.count && !special.contains(id) {
+            bytes += pieces[id]
+            owners += repeatElement(i, count: pieces[id].count)
         }
-        let fullText = String(decoding: bytes, as: UTF8.self)
-        var wordsOut: [(text: String, confidence: Double)] = []
-        var curBytes: [UInt8] = []
-        var curLogProbs: [Double] = []
-        var lastTokenProb: Double? = nil
-        func flushWord() {
-            guard !curBytes.isEmpty else { return }
-            let w = String(decoding: curBytes, as: UTF8.self).precomposedStringWithCompatibilityMapping
-            if !w.isEmpty {
-                // Use token-level geometric mean via byte-deduped run probs
-                let gm = curLogProbs.isEmpty ? 1.0 : exp(curLogProbs.reduce(0, +) / Double(curLogProbs.count))
-                wordsOut.append((w, gm))
+        // Byte tokens can spell broken UTF-8, which reads as U+FFFD in `decode`: longer or shorter than the bytes it stands for.
+        var text = "", owner: [Int] = []
+        var parser = Unicode.UTF8.ForwardParser(), rest = bytes.makeIterator(), at = 0
+        parsing: while true {
+            let scalar: Unicode.Scalar, length: Int
+            switch parser.parseScalar(from: &rest) {
+            case .valid(let encoded): (scalar, length) = (Unicode.UTF8.decode(encoded), encoded.count)
+            case .error(let count): (scalar, length) = ("\u{FFFD}", count)
+            case .emptyInput: break parsing
             }
-            curBytes.removeAll(keepingCapacity: true)
-            curLogProbs.removeAll(keepingCapacity: true)
-            lastTokenProb = nil
+            text.unicodeScalars.append(scalar)
+            owner += repeatElement(owners[at], count: UTF8.width(scalar))
+            at += length
         }
-        for i in 0..<bytes.count {
-            let b = bytes[i]
-            // ASCII whitespace: space (0x20), tab (0x09), LF (0x0A), CR (0x0D)
-            if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
-                flushWord()
+
+        var out: [Engine.WordConfidence] = [], word = "", tokens: [Int] = []
+        func endWord() {
+            guard !word.isEmpty else { return }
+            let mean = exp(tokens.reduce(0) { $0 + log(Double(probs[$1])) } / Double(tokens.count))
+            out += WordTimes.splitWords(word).map { .init(text: $0, confidence: mean) }
+            word = ""
+            tokens = []
+        }
+        var byte = 0
+        for character in text {
+            let end = byte + character.utf8.count
+            if character.isWhitespace {
+                endWord()
             } else {
-                curBytes.append(b)
-                let p = byteProbs[i]
-                if lastTokenProb == nil || lastTokenProb != p {
-                    curLogProbs.append(log(p))
-                    lastTokenProb = p
-                }
+                word.append(character)
+                for token in owner[byte..<end] where token != tokens.last { tokens.append(token) }
             }
+            byte = end
         }
-        flushWord()
-        var trimmed = fullText
-        if trimmed.hasPrefix(" ") { trimmed.removeFirst() }
-        trimmed = trimmed.trimmingCharacters(in: .whitespacesAndNewlines)
-        let meanConf = nProbTokens > 0 ? exp(logSumAll / Double(nProbTokens)) : nil
-        return (trimmed, wordsOut, meanConf)
+        endWord()
+        return out
     }
 }

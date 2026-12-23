@@ -1,6 +1,6 @@
 # cohere-metal
 
-[Cohere Transcribe 2.0 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) running on your Mac's GPU, on hand-written Metal kernels. There's no PyTorch, Core ML or MLX at runtime, unless you opt in to the [Neural Engine encoder](#the-neural-engine-encoder). It's Swift, about 1,000 lines of Metal, and one weights file.
+[Cohere Transcribe 2.0 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) running on your Mac's GPU, on hand-written Metal kernels. There's no PyTorch, Core ML or MLX at runtime, unless you opt in to the [Neural Engine encoder](#the-neural-engine-encoder). It's Swift, about 3,500 lines of Metal, and one weights file.
 
 On an M5 Pro it transcribes LibriSpeech test-clean at **397x real time** with a **1.77% word error rate**. That's the same accuracy as Cohere's own PyTorch code, and **5.9x faster**. A typical 6-second sentence comes back in about **15 ms**.
 
@@ -74,10 +74,11 @@ On the same M5 Pro, scored the same way and timed in one sitting, the 2.15B mode
 
 ## Smaller models
 
-Two smaller versions of Nano are opt-in; standard Nano stays the default.
+Three smaller versions of Nano are opt-in; standard Nano stays the default.
 
 - **The 8-bit model** (485 MB) stores the encoder at 8 bits and the decoder at 4. It's as accurate as standard Nano, uses about half the GPU memory, and keeps word timestamps.
 - **The 200 MB model** (210 MB) stores the encoder at 3 bits. It uses a quarter of the GPU memory. On clean speech it's as accurate as Cohere's own code; on noisy speech it makes about 1 more error in 1,000 words.
+- **The 132 MB model** stores about four in five weights in 2 bits and the rest in 3, in the decoder too. It's a seventh of standard Nano's size and as fast as the 200 MB model. It makes about 1 more error in 1,000 words than standard Nano on clean speech, and about 3 more on noisy speech. It was tuned and tested on English; other languages only had a quick check on 72 synthetic clips.
 
 LibriSpeech, clean mode, scored the same way as the table above:
 
@@ -87,13 +88,15 @@ LibriSpeech, clean mode, scored the same way as the table above:
 | cohere-metal, standard Nano | 913 MB | 965 MB | 1.82% | 3.45% |
 | **cohere-metal, 8-bit model** | **485 MB** | **512 MB** | **1.82%** | **3.47%** |
 | **cohere-metal, 200 MB model** | **210 MB** | **254 MB** | **1.84%** | 3.56% |
+| **cohere-metal, 132 MB model** | **132 MB** | **225 MB** | **1.96%** | 3.78% |
 | **200 MB model with `--beam`** | **210 MB** | **266 MB** | **1.83%** | 3.52% |
 
 - test-other is LibriSpeech's harder set: 2,939 clips, 5.3 hours of noisier, less clear speech.
-- **Speed.** On test-clean the 8-bit model ran at 431x real time, standard Nano at 397x, the 200 MB model at 377x and Cohere's PyTorch code at 62x. On an 87-second recording the 8-bit model is about as fast as standard Nano, and the 200 MB model about 5% slower. These were measured with other apps running, so treat them as rough.
-- **Load time.** 0.07 s for the 8-bit model and 0.06 s for the 200 MB one.
+- **Speed.** On test-clean the 8-bit model ran at 431x real time, standard Nano at 397x, the 200 MB model at 377x and Cohere's PyTorch code at 62x. On an 87-second recording the 8-bit model is about as fast as standard Nano, and the 200 MB model about 5% slower. In a later sitting the 132 MB model ran at 389x and the 200 MB one at 372x; on the 87-second recording they tie. These were measured with other apps running, so treat them as rough.
+- **Load time.** 0.07 s for the 8-bit model, 0.06 s for the 200 MB one and about 0.1 s for the 132 MB one, which unpacks its decoder first and needs about 32 MB more GPU memory while it does.
+- **Memory.** The GPU memory column includes the model file, which macOS can drop and read again when it needs the room. Without the file, the app takes about 180 MB with the 132 MB model and 134 MB with the 200 MB one, because the 132 MB model keeps an unpacked copy of its decoder.
 - `--beam` takes a second look at words the model is unsure of, on about one clip in seven. It gains a little accuracy and costs about a quarter of the speed (about 280x on test-clean).
-- Word timestamps work with the 8-bit model, within 10 ms of standard Nano's on 2,197 of 2,199 words. The 200 MB model doesn't have them yet.
+- Word timestamps work with the 8-bit model, within 10 ms of standard Nano's on 2,197 of 2,199 words. The 200 MB and 132 MB models don't have them yet.
 - `--beam` works with standard Nano too: 1.79% on test-clean and 3.42% on test-other, a little better than Cohere's code.
 
 ### Build them
@@ -117,13 +120,29 @@ tools/build_compact.sh                            # writes ~/.cache/cohere-metal
 
 The script downloads LibriSpeech dev-clean (337 MB) the first time and takes about a minute after that. It uses 160 of those clips to see how the encoder's inputs look on real speech. dev-clean shares no speakers with the test sets above. You can pass your own manifest of clips instead.
 
-From Swift, use `CompactEngine(folder:)` in place of `Engine()`. It has the same `transcribe` call, plus `transcribeBeam`.
+For the 132 MB model, build the 200 MB one first, then:
+
+```bash
+tools/build_tiny.sh                               # writes ~/.cache/cohere-metal/nano-tiny
+.build/release/cohere-metal transcribe --compact ~/.cache/cohere-metal/nano-tiny recording.m4a
+```
+
+It also downloads LibriSpeech dev-other (314 MB) for calibration and takes about 3 minutes. `tools/build_tiny.sh 0` makes a 120 MB version, all at 2 bits (2.12% on test-clean, 4.07% on test-other), and `tools/build_tiny.sh all` a 175 MB one, all at 3 bits (1.88% and 3.50%).
+
+From Swift, use `CompactEngine(folder:)` in place of `Engine()` for either. It has the same `transcribe` call, plus `transcribeBeam`.
 
 ### How the 200 MB model is made smaller
 
 - **Encoder at 3 bits.** Each encoder weight matrix is rotated with a Walsh-Hadamard transform, which spreads out the few unusually large weights, then rounded to 3 bits in groups of 64. The rounding uses GPTQ, which makes up for each column's error in the columns still to come, guided by how the encoder's inputs look on real speech.
 - **Unpacked on the fly.** Just before each matrix multiply, a kernel unpacks that matrix into a 12 MB scratch buffer small enough to stay in the chip's cache. The multiply then runs on the same fp16 tensor-op kernels as standard Nano.
 - **Decoder at 4 bits.** Standard Nano already runs its decoder at 4 bits; here the 4-bit copy is the only one stored, and the output layer shares the token embedding's copy.
+
+### How the 132 MB model is made smaller
+
+- **2 bits a weight, 256 possible values.** Rounding to 2 bits normally leaves each weight 4 values to choose from. Here a weight's value is looked up with its own 2 bits plus those of the three weights above it in the matrix, so its neighbours' bits narrow down which 4 of 256 values it can take. The bits are chosen for a whole column at once, with a Viterbi search inside GPTQ. This is trellis-coded quantization, the idea behind [QTIP](https://arxiv.org/abs/2406.11235).
+- **Still quick to unpack.** A weight only needs bits that are already in memory, never another weight's value, so the GPU can unpack every weight at the same time.
+- **A third bit where it counts.** The all-2-bit model is run on speech next to the full one, to see which matrices would bring its next-word choices closest to the full model's for the fewest extra bytes. Those get 3 bits. The rest stay at 2.
+- **The decoder too.** Its matrices and the token embedding are stored the same way, which takes them from 51 MB to about 28. The decoder multiplies by all its weights for every token, so looking them up each time was slow. Instead the engine unpacks them once, at load, into the 4-bit layout the 200 MB model uses, and runs the same kernels.
 
 `tools/export_compact.py` can also write 2-bit and ternary (-1, 0, +1) encoders. They're smaller but noticeably less accurate: in our tests a ternary model was 121 MB and scored 2.6% on test-clean.
 
@@ -143,9 +162,20 @@ let (raw, _) = try engine.transcribe(samples, mode: .verbatim)
 
 An `Engine` handles one transcription at a time. Make one when your app starts and keep it.
 
+`Engine` runs standard Nano, the 8-bit model and the 2.15B model; the 200 MB and 132 MB ones need `CompactEngine`. `SpeechModels.open` looks in a model's folder and picks the right one. Both are a `SpeechModel`, so code written for that works with every model:
+
+```swift
+let model = try SpeechModels.open(folder)                   // any model's folder
+let (text, _) = try model.transcribe(samples, mode: .clean, language: "en")
+```
+
+The small models can't time words: asking them to throws `EngineError.unsupported`.
+
+If you already have a guess at the words, `transcribe(_:mode:language:guess:)` takes it as token IDs and gives the same text sooner. The small models check 32 guessed tokens at a time instead of writing them one by one; the others ignore the guess. It returns the tokens, so that a read of a recording can be the guess for a later read of more of it, which is how [live typing](#live-typing) uses it.
+
 The package builds for macOS 15 and iOS 18, so an app that still supports those can depend on it. There, `Engine()` throws `EngineError.needsMacOS26`, and the app can fall back to another engine.
 
-For Swift Concurrency apps, `CohereTranscriber` wraps `Engine` in an actor with serialized GPU access, automatic keep-warm while speaking, and explicit `unload()` / `load()` memory management:
+For Swift Concurrency apps, `CohereTranscriber` wraps any of the models in an actor with serialized GPU access, automatic keep-warm while speaking, and explicit `unload()` / `load()` memory management:
 
 ```swift
 let transcriber = try CohereTranscriber()
@@ -169,7 +199,51 @@ curl -s -X POST http://127.0.0.1:8080/v1/audio/align -F file=@clip.wav -F text="
 - **Endpoints.** `GET /health` names the model, chip and GPU profile. `POST /v1/warmup` wakes the GPU clocks after idle (see "Latency after idle"). `POST /v1/audio/transcriptions` takes a multipart `file` plus optional `language`, `mode` (`clean` or `verbatim`) and `timestamps`; it answers with `text`, `timing_ms`, and `words` when asked. `POST /v1/audio/align` takes a `file` and its `text`.
 - **Audio.** Anything macOS can decode, sent as a multipart file or as the raw request body. Raw 16 kHz mono PCM, as signed 16-bit little-endian samples, works with `Content-Type: audio/pcm`, up to 64 MiB per request (about 35 minutes of 16 kHz mono WAV).
 - **Errors.** A failed request answers `{"error": ...}` with a status that says whose fault it was: `400` for a malformed request or audio that can't be decoded, `422` when the engine works but can't do the job as asked (a language the bundle wasn't exported with, word times from an export without the timestamp heads, a clip too long to align), and `500` when the engine or GPU failed.
+- **Models.** Add `--compact <dir>` to serve the 200 MB or 132 MB model. Those answer `422` to requests for word times.
 - **Scope.** It listens on 127.0.0.1 by default and handles one request at a time, the same as one `Engine`. It refuses requests that come from web pages, but it has no authentication, so only bind it to another address on a network you trust.
+
+## Live typing
+
+`LiveTranscription` puts the words into a text box while someone is still speaking, instead of all at once when they stop. Append sound as it arrives, call `update()` whenever you like, and make the edits it returns. `finish()` returns the last edits and the whole text.
+
+```swift
+let live = try LiveTranscription(model)                     // any model; .fix, or typing: .appendOnly
+live.append(samples)                                        // 16 kHz mono, as the microphone gives it
+for edit in try live.update() { box = edit.applied(to: box) }   // or select edit.offset..+delete and type edit.insert
+let (edits, text) = try live.finish()
+```
+
+```bash
+.build/release/cohere-metal live recording.m4a              # plays it at speaking speed and shows the box
+.build/release/cohere-metal live --json recording.m4a       # the edits, with their times
+.build/release/cohere-metal live --compact ~/.cache/cohere-metal/nano-tiny recording.m4a   # with a small model
+```
+
+Each `update()` reads the unfinished part again, and the model's newest words change from one read to the next. Most of that churn is commas and capitals: on 300 LibriSpeech dev clips, 1,427 of the 1,985 changes to a word that wasn't among the newest two were punctuation or case. So `LiveTyping` types a word only once it has come out the same for 0.3 s of speech, never types the newest word, and types a word's punctuation with the word after it. In `.fix` mode a typed word is put right once the reads agree on a different word for 0.7 s, but commas and capitals are left alone until a pause. A pause of a second ends a piece, which is read once more from start to end and made to match exactly. Edits are in place and only change what differs, in UTF-16 offsets so they line up with macOS's accessibility ranges. `.appendOnly` never takes anything back until the end, for boxes where the app can't check its text is still there.
+
+Measured with `cohere-metal livebench` and `bench/live_score.py`: sound arrives 10 ms at a time, the words are read every 0.1 s of it, and each read's real GPU time on the M5 Pro is added to the clock. A word's delay is from the moment it ends in the audio, using the whole clip's word timestamps, until the last of its letters is in the box.
+
+| 300 LibriSpeech test clips, 4–30 s (clean and other) | `.fix` | `.appendOnly` |
+| --- | --- | --- |
+| In the box after the word ends, median | 0.34 s | 0.36 s |
+| 90% of words within | 0.68 s | 2.76 s |
+| Typed words changed while speaking, per 100 words | 1.49 | 0 |
+| Changed at a pause / at the end, per 100 words | 0 / 1.12 | 0.03 / 1.81 |
+| Word error rate (whole clip at once: 1.77%) | 1.78% | 1.78% |
+
+Without live typing every word waits for the end: a median 3.9 s after it was said on the dev clips. On 20 one-minute takes made from consecutive test clips with 0.3–1.2 s pauses between them, the median is 0.35 s, 90% are in within 0.90 s, and per 100 words 1.97 change while speaking, 1.17 at a pause and 0.18 at the end. Pieces are read without the words around them, which costs a little accuracy: 2.82% wrong words, against 2.67% reading 35 s at a time. Ending pieces at 0.6 s pauses was quicker (90% within 0.67 s) but less accurate (3.01% on the takes, 1.98% on the test clips); at 1.5 s, 2.58% but 5.19 changes per 100 words and 90% within 1.22 s.
+
+The small models type just as promptly. On 80 test clips and 8 one-minute takes of the same kind, in `.fix` mode:
+
+| | Standard Nano | 200 MB model | 132 MB model |
+| --- | --- | --- | --- |
+| In the box after the word ends, median / 90% within | 0.35 / 0.75 s | 0.34 / 0.72 s | 0.35 / 0.76 s |
+| The same on the takes | 0.35 / 0.79 s | 0.35 / 0.78 s | 0.35 / 0.80 s |
+| Word error rate live (whole clip at once) | 2.35% (2.20%) | 2.35% (2.25%) | 2.45% (2.30%) |
+
+With them, each read is the guess for the next one, which changes nothing that is typed. Read back to back, a read takes about 12 ms instead of 16–19. At speaking pace, where the GPU slows down between reads, it takes about 16 ms instead of 21.
+
+Chinese and Japanese, written without spaces between words, aren't supported yet.
 
 ## Word timestamps
 
@@ -254,21 +328,26 @@ One row of the CTC head that times words (`aux_ctc.heads.8`, the row for the Gre
 
 - **Languages.** The export builds prompts for all 14 of the model's languages and `auto` (`--language de`, or `language: "de"` in Swift). Accuracy is measured on English only; German, French and Japanese were spot-checked. Word timestamps split words at spaces, so they work for every language but Chinese and Japanese, which transformers times token by token.
 - **Forced alignment length.** `Engine.align` aligns single clips up to 35 s directly (longer recordings should be split first).
-- **No streaming.** It transcribes whole clips. At these speeds you can re-run on the growing clip if you want live text.
+- **No true streaming.** The model reads whole clips. [Live typing](#live-typing) gets live text by reading the unfinished part again as it grows.
 - **Measured on an M5 Pro.** Every number in this README comes from one M5 Pro. The encoder's tile sizes are tuned separately for M3 and M4 chips and for M5 chips, each with a small-GPU and a large-GPU table; contributors measured them on an M3 Ultra, M4 Pro, M5 Pro, M5 Max and M5 Ultra. `COHERE_METAL_PROFILE=apple9-compact` (or `apple9-wide`, `apple10-compact`, `apple10-wide`) overrides the detected one.
 - **iPhone and iPad.** The package builds for iOS and iPadOS 26, and a contributor ran it on an iPhone with an A20 Pro. It hasn't been tested on other devices.
 
 ## Layout
 
 ```
-Sources/CohereMetal/    the engine: Engine.swift (the passes), Kernels.metal (every GPU kernel), Model.swift (weights);
-                        word timestamps in AlignmentHeads.swift + Alignment.metal (GPU) and WordTimes.swift (CPU)
+Sources/CohereMetal/    SpeechModel.swift (what every model can do) and Chunks.swift (long recordings, silence, retries);
+                        the engine: Engine.swift (the passes), Kernels.metal (its GPU kernels), Model.swift (weights);
+                        word timestamps in AlignmentHeads.swift + Alignment.metal (GPU) and WordTimes.swift (CPU);
+                        live typing in LiveTranscription.swift (pieces, reads) and LiveTyping.swift (what to type);
+                        checking guesses in CompactEngine+Draft.swift + Draft.metal (small models)
 Sources/cohere-metal/   the CLI; Server.swift is `cohere-metal serve`
 tools/export.py         Hugging Face model -> weights.bin + index.json + vocab.json + alignment.json
 tools/reference.py      fp32 PyTorch reference over the exported weights
 tools/export_coreml.py  the optional Neural Engine encoder -> encoder.mlmodelc (see "The Neural Engine encoder")
 tools/build_compact.sh  the 200 MB model (see "Smaller models"): calibrate, then tools/export_compact.py;
                         it runs in CompactEngine.swift + Compact.metal
+tools/build_tiny.sh     the 132 MB model: trellis.py + trellis.c (coding), trellis_decoder_stats.py and trellis_mix.py
+                        (what to spend bits on), export_trellis.py (packing)
 bench/                  LibriSpeech download, runners and scoring
 ```
 

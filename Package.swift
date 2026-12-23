@@ -12,7 +12,7 @@ let package = Package(
     targets: [
         .target(
             name: "CohereMetal",
-            resources: [.copy("Kernels.metal"), .copy("Alignment.metal"), .copy("Compact.metal")]
+            resources: [.copy("Kernels.metal"), .copy("Alignment.metal"), .copy("Compact.metal"), .copy("Draft.metal")]
         ),
         .executableTarget(name: "cohere-metal", dependencies: ["CohereMetal"]),
         .testTarget(name: "CohereMetalTests", dependencies: ["CohereMetal"]),

@@ -2120,8 +2120,8 @@ kernel void dec_next_margin(device const float *logits [[buffer(0)]],
     if (tid == 0) st->pos = pos + 1;
 }
 
-// Opt-in calibrated confidence decode: exact greedy argmax + exact softmax probability
-// `probs[pos + 1] = 1.0f / sum_i exp(logits[i] - max_logit)` over full float[vocab] logits.
+// For word confidence: the best token, as dec_next picks it, and its softmax probability over the whole vocabulary,
+// probs[pos + 1] = 1 / sum_i exp(logits[i] - max).
 kernel void dec_next_prob(device const float *logits [[buffer(0)]],
                           device int *tokens [[buffer(1)]],
                           device DecState *st [[buffer(2)]],

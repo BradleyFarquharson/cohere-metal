@@ -1,6 +1,6 @@
 import Foundation
 
-/// Thread-safe Swift Concurrency wrapper around `Engine` designed for live dictation apps.
+/// Thread-safe Swift Concurrency wrapper around any of the models, designed for live dictation apps.
 ///
 /// Serializes GPU work automatically, supports periodic GPU clock warming (`startKeepingWarm`) while the user is
 /// speaking so post-idle latency stays low, and lets apps release/reload GPU weights under memory pressure.
@@ -9,7 +9,7 @@ public actor CohereTranscriber {
     public let int4: Set<Engine.Role>
     public let encoder: Engine.EncoderBackend
 
-    private var engine: Engine?
+    private var engine: (any SpeechModel)?
     private var keepWarmTask: Task<Void, Never>?
 
     public init(folder: URL = Model.defaultFolder,
@@ -20,7 +20,7 @@ public actor CohereTranscriber {
         self.int4 = int4
         self.encoder = encoder
         if preload {
-            self.engine = try Engine(folder: folder, int4: int4, encoder: encoder)
+            self.engine = try SpeechModels.open(folder, int4: int4, encoder: encoder)
         }
     }
 
@@ -31,10 +31,10 @@ public actor CohereTranscriber {
     /// True when weights and GPU pipelines are currently resident.
     public var isLoaded: Bool { engine != nil }
 
-    /// Loads the underlying `Engine` if not already loaded.
+    /// Loads the model if not already loaded.
     public func load() throws {
         if engine == nil {
-            engine = try Engine(folder: folder, int4: int4, encoder: encoder)
+            engine = try SpeechModels.open(folder, int4: int4, encoder: encoder)
         }
     }
 
@@ -44,7 +44,7 @@ public actor CohereTranscriber {
         engine = nil
     }
 
-    /// Releases and re-initializes the underlying `Engine`.
+    /// Releases and loads the model again.
     public func reload() throws {
         unload()
         try load()
@@ -89,9 +89,9 @@ public actor CohereTranscriber {
         return try eng.align(audio, text: text, language: language)
     }
 
-    private func ensureEngine() throws -> Engine {
+    private func ensureEngine() throws -> any SpeechModel {
         if let engine { return engine }
-        let created = try Engine(folder: folder, int4: int4, encoder: encoder)
+        let created = try SpeechModels.open(folder, int4: int4, encoder: encoder)
         engine = created
         return created
     }

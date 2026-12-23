@@ -41,22 +41,15 @@ extension Engine {
             let dc = engine.cfg.decoder
             let K = dc.dim
             let head = engine.dec.head
-            if engine.int4Roles.contains(.head) {
-                let pipe = try gpu.pipeline("gemv_q4_r2", ints: [0: Epi.float.rawValue, 7: Int32(K / 32)],
-                                            bools: [2: true, 4: true, 5: true, 6: false])
-                let tgBytes = (16 * (K / 32 + 1) + K / 32 + 8) * 4
-                headFloat = Mat(wBuf: head.wBuf, q: head.q, s: head.s, pipeline: pipe,
-                                perGroup: 16, threads: 256, tgBytes: tgBytes,
-                                multiRow: head.multiRow, multiPerGroup: 8, multiThreads: 256)
-            } else {
-                // Same rows per threadgroup as the output layer's own kernel: the single-row decode dispatches this
-                // copy from the indirect slot that `head.perGroup` sizes.
-                let pipe = try gpu.pipeline("gemv_q8_r\(head.perGroup / 8)", ints: [0: Epi.float.rawValue],
-                                            bools: [2: true, 4: true, 6: false])
-                headFloat = Mat(wBuf: head.wBuf, q: head.q, s: head.s, pipeline: pipe,
-                                perGroup: head.perGroup, threads: 256, tgBytes: 16,
-                                multiRow: head.multiRow, multiPerGroup: 8, multiThreads: 256)
-            }
+            // The same kernel and rows per threadgroup as the output layer's own: the single-row decode dispatches this copy
+            // from the indirect slot that `head.perGroup` sizes.
+            let four = engine.int4Roles.contains(.head), r = head.perGroup / 8
+            let pipe = four
+                ? try gpu.pipeline("gemv_q4_r\(r)", ints: [0: Epi.float.rawValue, 7: Int32(K / 32)], bools: [2: true, 4: true, 5: true, 6: false])
+                : try gpu.pipeline("gemv_q8_r\(r)", ints: [0: Epi.float.rawValue], bools: [2: true, 4: true, 6: false])
+            headFloat = Mat(wBuf: head.wBuf, q: head.q, s: head.s, pipeline: pipe,
+                            perGroup: head.perGroup, threads: head.threads, tgBytes: head.tgBytes,
+                            multiRow: head.multiRow, multiPerGroup: head.multiPerGroup, multiThreads: head.multiThreads)
             decNextMargin = try gpu.pipeline("dec_next_margin")
             decNextProb = try gpu.pipeline("dec_next_prob")
             copyKVBeam = try gpu.pipeline("copy_kv_beam")
@@ -322,8 +315,7 @@ extension Engine {
         if let err = cb.error ?? inflight.compactMap(\.error).first { throw err }
         if cancelled { throw CancellationError() }
 
-        let count = Int(st[0]) + 2
-        let greedyIds = (prompt.count..<min(count, maxLen)).map { Int(tok[$0]) }
+        let greedyIds = (prompt.count..<Engine.tokensWritten(st, maxLen: maxLen)).map { Int(tok[$0]) }
         let greedyText = detok.decode(greedyIds)
         let minMargin = mPtr[0]
         timing.encoder = cb.gpuEndTime - cb.gpuStartTime

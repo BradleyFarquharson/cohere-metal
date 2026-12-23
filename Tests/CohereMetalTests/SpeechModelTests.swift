@@ -55,6 +55,43 @@ final class SpeechModelTests: XCTestCase {
         }
     }
 
+    func testConfidenceNeverChangesTheWords() throws {
+        let audio = try AudioLoader.load16kMono(url: speech())
+        for folder in try folders() {
+            let name = folder.lastPathComponent
+            guard !SpeechModels.isCompact(folder) else {
+                let model = try SpeechModels.open(folder)
+                XCTAssertThrowsError(try model.transcribe(audio, mode: .clean, language: "en", timestamps: false, confidence: true), name) { error in
+                    guard case EngineError.unsupported = error else { return XCTFail("\(name): expected .unsupported, got \(error)") }
+                }
+                continue
+            }
+            for rows in [[:], [.head: 4]] as [[Engine.Role: Int]] {
+                let model = try Engine(folder: folder, rows: rows)
+                let text = try model.transcribe(audio).text
+                let r = try model.transcribe(audio, confidence: true)
+                XCTAssertEqual(r.text, text, name)
+                XCTAssertEqual(r.wordConfidences.map(\.text), WordTimes.splitWords(text), name)
+                XCTAssertTrue(r.wordConfidences.allSatisfy { $0.confidence > 0 && $0.confidence <= 1.0001 }, name)
+                XCTAssertGreaterThan(try XCTUnwrap(r.meanConfidence), 0.5, name)
+
+                // the last token's probability, worked out again here from the scores its step left behind
+                let at = Engine.tokensWritten(model.state.contents().assumingMemoryBound(to: Int32.self), maxLen: model.maxLen) - 1
+                let id = Int(model.tokens.contents().assumingMemoryBound(to: Int32.self)[at]), state = model.beamState!
+                let scores = UnsafeBufferPointer(start: state.logitsShared.contents().assumingMemoryBound(to: Float.self), count: model.cfg.decoder.vocab)
+                let expected = 1 / scores.reduce(0.0) { $0 + exp(Double($1) - Double(scores[id])) }
+                XCTAssertEqual(Double(state.probsBuf.contents().assumingMemoryBound(to: Float.self)[at]), expected, accuracy: 1e-4, name)
+
+                if model.model.entries.keys.contains(where: { $0.hasPrefix("align") }) {
+                    let timed = try model.transcribe(audio, timestamps: true, confidence: true)
+                    XCTAssertEqual(timed.words.map(\.confidence), timed.wordConfidences.map(\.confidence), name)
+                    XCTAssertNil(try model.transcribe(audio, timestamps: true).words[0].confidence, name)
+                }
+                XCTAssertNil(try model.transcribe([Float](repeating: 0, count: 32000), confidence: true).meanConfidence, name)
+            }
+        }
+    }
+
     func testAGuessNeverChangesTheWords() throws {
         let audio = try AudioLoader.load16kMono(url: speech())
         for folder in try folders() {

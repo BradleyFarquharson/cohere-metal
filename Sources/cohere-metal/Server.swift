@@ -5,7 +5,7 @@ import Foundation
 /// Minimal zero-dependency HTTP/1.1 transcription server (`cohere-metal serve`).
 /// Keeps one model loaded on the GPU so each request skips the model load. Requests are handled one at a time.
 enum HTTPServer {
-    static let maxBodyBytes = 256 * 1024 * 1024  // 256 MiB (supports ~70 min raw 16 kHz float32 PCM in memory)
+    static let maxBodyBytes = 256 * 1024 * 1024  // 256 MiB: about 70 minutes of float samples, 140 of 16-bit ones
     static let requestSeconds = 60.0             // to receive one whole request, headers and body
     static let headerSeconds = 5.0               // to receive its headers: a silent connection holds up every other
 
@@ -82,11 +82,7 @@ enum HTTPServer {
     }
 
     private static func handleConnection(fd: Int32, loopback: Bool, engine: any SpeechModel, defaultLanguage: String, defaultMode: Engine.Mode) {
-        guard let req = readRequest(fd: fd) else { return }
-        if let refusal = webPageRefusal(req.headers, loopback: loopback) {
-            sendError(fd: fd, status: 403, message: refusal)
-            return
-        }
+        guard let req = readRequest(fd: fd, loopback: loopback) else { return }
         switch (req.method, req.path) {
         case ("GET", "/health"):
             sendJSON(fd: fd, status: 200, object: [
@@ -166,7 +162,7 @@ enum HTTPServer {
                 if let p = parts.first(where: { $0.name == "timestamps" }), let v = String(data: p.data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) {
                     wantTimestamps = parseBool(v)
                 }
-                if let p = parts.first(where: { $0.name == "confidence" }), let v = String(data: p.data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) {
+                if let p = parts.first(where: { $0.name == "confidence" }), let v = nonBlank(String(data: p.data, encoding: .utf8)) {
                     wantConfidence = parseBool(v)
                 }
             }
@@ -202,22 +198,22 @@ enum HTTPServer {
             if wantTimestamps {
                 payload["words"] = result.words.map { w -> [String: Any] in
                     var d: [String: Any] = ["text": w.text, "start": w.start, "end": w.end]
-                    if let c = w.confidence { d["confidence"] = (c * 10000).rounded() / 10000 }
+                    if let c = w.confidence { d["confidence"] = rounded(c) }
                     return d
                 }
                 if let err = result.alignmentError { payload["alignment_error"] = err }
             }
             if wantConfidence {
-                if let mc = result.meanConfidence { payload["mean_confidence"] = (mc * 10000).rounded() / 10000 }
-                payload["word_confidences"] = result.wordConfidences.map {
-                    ["text": $0.text, "confidence": ($0.confidence * 10000).rounded() / 10000]
-                }
+                if let mean = result.meanConfidence { payload["mean_confidence"] = rounded(mean) }
+                payload["word_confidences"] = result.wordConfidences.map { ["text": $0.text, "confidence": rounded($0.confidence)] }
             }
             sendJSON(fd: fd, status: 200, object: payload)
         } catch {
             sendEngineError(fd: fd, error)
         }
     }
+
+    private static func rounded(_ confidence: Double) -> Double { (confidence * 10000).rounded() / 10000 }
 
     private static func handleAlign(fd: Int32, req: Request, engine: any SpeechModel, defaultLanguage: String) {
         do {
@@ -284,7 +280,12 @@ enum HTTPServer {
     /// the server could not store them to decode.
     private static func decodedAudio(fd: Int32, _ data: Data, contentType: String, filename: String?, formatHint: String?) -> [Float]? {
         do {
-            return try decodeAudioBytes(data, contentType: contentType, filename: filename, formatHint: formatHint)
+            let samples = try decodeAudioBytes(data, contentType: contentType, filename: filename, formatHint: formatHint)
+            guard samples.allSatisfy(\.isFinite) else {
+                sendError(fd: fd, status: 400, message: "could not read the audio: it has samples that aren't numbers")
+                return nil
+            }
+            return samples
         } catch let error as StorageError {
             sendError(fd: fd, status: 500, message: "could not save the upload to decode it: \(error.underlying.localizedDescription)")
             return nil
@@ -306,13 +307,11 @@ enum HTTPServer {
     }
 
     private static func decodeAudioBytes(_ data: Data, contentType: String, filename: String?, formatHint: String?) throws -> [Float] {
-        let ct = contentType.lowercased()
-        if formatHint == "pcmf32" || ct.contains("audio/pcm-f32") || filename?.lowercased().hasSuffix(".f32") == true {
-            return AudioLoader.fromPCMFloat32(data)
-        }
-        if formatHint == "pcm16" || ct.contains("audio/pcm") || filename?.lowercased().hasSuffix(".pcm") == true {
-            return AudioLoader.fromPCM16(data)
-        }
+        let ct = contentType.lowercased(), name = filename?.lowercased() ?? ""
+        // Raw samples don't say what they are, so what the caller says comes before what the type or name suggests.
+        if formatHint == "pcm16" { return AudioLoader.fromPCM16(data) }
+        if formatHint == "pcmf32" || ct.contains("audio/pcm-f32") || name.hasSuffix(".f32") { return AudioLoader.fromPCMFloat32(data) }
+        if ct.contains("audio/pcm") || name.hasSuffix(".pcm") { return AudioLoader.fromPCM16(data) }
         let ext = guessExtension(data: data, contentType: ct, filename: filename, formatHint: formatHint)
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("cohere-metal-\(UUID().uuidString).\(ext)")
         do { try data.write(to: tmp) } catch { throw StorageError(underlying: error) }
@@ -359,7 +358,7 @@ enum HTTPServer {
         return n <= 0 && deadline.timeIntervalSinceNow <= 0 ? nil : n
     }
 
-    private static func readRequest(fd: Int32) -> Request? {
+    private static func readRequest(fd: Int32, loopback: Bool) -> Request? {
         var buf = Data()
         let sep = Data("\r\n\r\n".utf8)
         var chunk = [UInt8](repeating: 0, count: 16384)
@@ -404,6 +403,12 @@ enum HTTPServer {
                 let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
                 headers[k] = v
             }
+        }
+
+        // Before the body, so that a page can't make the server hold one.
+        if let refusal = webPageRefusal(headers, loopback: loopback) {
+            sendError(fd: fd, status: 403, message: refusal)
+            return nil
         }
 
         if headers["expect"]?.lowercased().contains("100-continue") == true {

@@ -66,7 +66,8 @@ public enum AudioLoader {
         return out
     }
 
-    /// Reads little-endian IEEE-754 32-bit float 16 kHz mono PCM bytes directly in memory (zero disk writes).
+    /// The samples in 32-bit little-endian float 16 kHz mono PCM bytes. As in `fromPCM16`, they may start at any address,
+    /// and up to three trailing bytes are ignored.
     public static func fromPCMFloat32(_ data: Data) -> [Float] {
         let count = data.count / MemoryLayout<UInt32>.size
         guard count > 0 else { return [] }

@@ -925,8 +925,7 @@ public final class CompactEngine: ChunkModel {
         }
         for c in inflight { c.waitUntilCompleted() }
         if let err = cb.error ?? inflight.compactMap(\.error).first { throw err }
-        let count = Int(st[0]) + 2
-        let ids = (prompt.count..<min(count, maxLen)).map { Int(tok[$0]) }
+        let ids = (prompt.count..<Engine.tokensWritten(st, maxLen: maxLen)).map { Int(tok[$0]) }
         timing.encoder = cb.gpuEndTime - cb.gpuStartTime
         timing.decoder = Date().timeIntervalSince(t1) - timing.encoder
         timing.tokens = ids.count

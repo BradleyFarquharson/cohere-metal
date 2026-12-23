@@ -22,6 +22,11 @@ cohere-metal: Cohere Transcribe 2.0 and Nano on the Mac's GPU.
   cohere-metal eval --manifest m.jsonl --out r.jsonl [--language <code>|auto] [--verbatim] [--timestamps | --beam] [--compact <dir>]
       Transcribes every clip in a manifest ({"id", "wav"} per line) and writes {"id", "hyp", "proc_s"} per line,
       plus r.jsonl.meta.json. Used by bench/librispeech.sh. --timestamps adds "words": [[text, start, end], ...].
+  cohere-metal live [--append] [--json] [--compact <dir>] <audio>
+      Plays the audio as if it were being spoken and types the words as they come (see "Live typing" in the README).
+      --json prints each edit to the text box instead: {"t", "offset", "delete", "insert"}, counted in UTF-16 units.
+  cohere-metal livebench --manifest m.jsonl --out r.jsonl [--append] [--compact <dir>]
+      The same for every clip in a manifest, at speaking speed, with each edit's time; bench/live_score.py scores it.
   cohere-metal bench <audio> [n] [--compact <dir>]   times n runs of one file (default 20); --timestamps times them with word times
   cohere-metal membench <audio> [--timestamps | --compact <dir>]    memory after loading and after one transcription
   cohere-metal profile <audio>         GPU time per kernel (one compute pass each, so slower than a real run)
@@ -119,6 +124,22 @@ let beamWidth = Int(option("--beam-width", in: args) ?? "4") ?? 4
 /// $COHERE_METAL_COMPACT or `--compact`: one of the small models. (`--compact` works for any model folder.)
 let compactDir = option("--compact", in: args) ?? ProcessInfo.processInfo.environment["COHERE_METAL_COMPACT"]
 
+/// The command's arguments that aren't options or their values.
+func fileArguments() -> [String] {
+    var files: [String] = []
+    var idx = 1
+    while idx < args.count {
+        let a = args[idx]
+        if ["--language", "-l", "--compact", "--skip-enc", "--skip-dec", "--tau", "--alpha", "--beam-width"].contains(a) {
+            idx += 2
+            continue
+        }
+        if !a.hasPrefix("-") { files.append(a) }
+        idx += 1
+    }
+    return files
+}
+
 /// The model the command asked for, from `--compact`, else $COHERE_METAL_DIR or the default folder.
 func openModel() throws -> any SpeechModel {
     let folder = compactDir.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? Model.defaultFolder
@@ -165,17 +186,7 @@ do {
     }
     switch args.first {
     case "transcribe":
-        var files: [String] = []
-        var idx = 1
-        while idx < args.count {
-            let a = args[idx]
-            if ["--language", "-l", "--compact", "--skip-enc", "--skip-dec", "--tau", "--alpha", "--beam-width"].contains(a) {
-                idx += 2
-                continue
-            }
-            if !a.hasPrefix("-") { files.append(a) }
-            idx += 1
-        }
+        let files = fileArguments()
         if files.isEmpty { fail(usage) }
         let model = try openModel()
         for path in files {
@@ -510,6 +521,71 @@ do {
         let t0 = Date()
         try engine.collectEncoderHessians(clips, outDir: URL(fileURLWithPath: outDir, isDirectory: true))
         print(String(format: "Calibration complete in %.1f s", Date().timeIntervalSince(t0)))
+
+    case "live", "livebench":
+        // Plays each clip as if it were being spoken: sound arrives 10 ms at a time, the words are read again every
+        // 0.1 s of sound, and the clock runs at speaking speed plus however long each read takes.
+        let typingMode: LiveTyping.Mode = args.contains("--append") ? .appendOnly : .fix
+        let model = try loadedModel().model
+        _ = try model.transcribe([Float](repeating: 0.01, count: 16000), mode: mode, language: language)
+        func play(_ audio: [Float], each: (Double, [LiveTyping.Edit], [String]) throws -> Void) throws -> String {
+            let live = try LiveTranscription(model, mode: mode, language: language, typing: typingMode)
+            var at = 0, free = 0.0  // when the last read ended, on the speaking clock
+            while at < audio.count {
+                let n = min(160, audio.count - at)
+                live.append(Array(audio[at..<(at + n)]))
+                at += n
+                if at % 1600 == 0 || at == audio.count {
+                    let t0 = Date()
+                    let edits = try live.update()
+                    // A read starts once its sound has arrived and the last read is done.
+                    free = max(free, Double(at) / 16000) + Date().timeIntervalSince(t0)
+                    if !edits.isEmpty { try each(free, edits, edits.indices.map { $0 < live.pieceEdits ? "pause" : "live" }) }
+                }
+            }
+            let t0 = Date()
+            let (edits, text) = try live.finish()
+            if !edits.isEmpty { try each(max(free, Double(audio.count) / 16000) + Date().timeIntervalSince(t0), edits, edits.map { _ in "end" }) }
+            return text
+        }
+        if args.first == "live" {
+            guard let path = fileArguments().last else { fail(usage) }
+            let audio = try readAudio(path)
+            let json = args.contains("--json")
+            var shown = ""
+            let text = try play(audio) { t, es, _ in
+                if json {
+                    for e in es {
+                        let row: [String: Any] = ["t": (t * 1000).rounded() / 1000, "offset": e.offset, "delete": e.delete, "insert": e.insert]
+                        print(String(data: try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys]), encoding: .utf8)!)
+                    }
+                } else {
+                    for e in es { shown = e.applied(to: shown) }
+                    print(String(format: "%6.2f s  ", t) + shown)
+                }
+            }
+            if json { print(String(data: try JSONSerialization.data(withJSONObject: ["text": text]), encoding: .utf8)!) }
+            break
+        }
+        guard let manifest = option("--manifest", in: args), let outPath = option("--out", in: args) else { fail(usage) }
+        let clips = try String(contentsOfFile: manifest, encoding: .utf8).split(separator: "\n").compactMap {
+            try JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]
+        }
+        FileManager.default.createFile(atPath: outPath, contents: nil)
+        let out = try FileHandle(forWritingTo: URL(fileURLWithPath: outPath))
+        for (i, clip) in clips.enumerated() {
+            let audio = try readAudio(clip["wav"] as? String ?? "")
+            var edits: [[Any]] = []
+            let text = try play(audio) { t, es, kinds in for (e, k) in zip(es, kinds) { edits.append([t, e.offset, e.delete, e.insert, k]) } }
+            // The whole clip read at once, with each word's time, to say how long after its end each word was typed.
+            let whole = try model.transcribe(audio, mode: mode, language: language, timestamps: !(model is CompactEngine))
+            let row: [String: Any] = ["id": clip["id"] ?? "", "dur": Double(audio.count) / 16000, "edits": edits, "text": text,
+                                      "whole": whole.text, "words": whole.words.map { [$0.text, $0.start, $0.end] }]
+            out.write(try JSONSerialization.data(withJSONObject: row))
+            out.write("\n".data(using: .utf8)!)
+            if (i + 1) % 50 == 0 || i + 1 == clips.count { print("\(i + 1)/\(clips.count) done") }
+        }
+        try out.close()
 
     case "membench":
         func memStats() -> (physMB: Double, rssMB: Double) {

@@ -3,7 +3,7 @@ import Foundation
 import Metal
 
 /// Cohere Transcribe 2.0 and Nano on the GPU: audio in, text out. Not thread-safe; one transcription at a time.
-public final class Engine {
+public final class Engine: ChunkModel {
     public enum Mode: String, Sendable { case verbatim, clean }
     /// Where the encoder runs. The decoder always runs on the GPU.
     public enum EncoderBackend: String, Sendable { case gpu, neuralEngine = "ane" }
@@ -24,16 +24,21 @@ public final class Engine {
 
     public struct Timing: Sendable {
         public var mel: Double = 0, encoder: Double = 0, decoder: Double = 0, cpuEncode: Double = 0, tokens = 0, steps = 0
+        /// With a guess: how many rounds of checking it took, and how many of its tokens were right.
+        public var guessRounds = 0, guessedRight = 0
         public var total: Double { mel + encoder + decoder }
         public init() {}
         mutating func add(_ t: Timing) {
             mel += t.mel; encoder += t.encoder; decoder += t.decoder; cpuEncode += t.cpuEncode
             tokens += t.tokens; steps += t.steps
+            guessRounds += t.guessRounds; guessedRight += t.guessedRight
         }
     }
 
     let gpu: GPU
     public let model: Model
+    public var folder: URL { model.folder }
+    public var config: Model.Config { cfg }
     public var device: MTLDevice { gpu.device }
     public var gpuProfile: GPUProfile { gpu.profile }
     let detok: Detokenizer
@@ -522,161 +527,16 @@ public final class Engine {
 
     /// Transcribes 16 kHz mono samples in [-1, 1).
     public func transcribe(_ audio: [Float], mode: Mode = .clean, language: String = "en") throws -> (text: String, timing: Timing) {
-        let limit = Int((cfg.mel.max_clip_s - cfg.mel.overlap_s) * 16000)
-        let chunks = audio.count <= limit ? [audio[...]] : Engine.split(audio, config: cfg.mel)
+        let chunks = chunks(audio)
         if let neural, neural.ready, chunks.count > 1 { return try transcribePipelined(chunks, mode: mode, language: language) }
-        var timing = Timing()
-        var texts: [String] = []
-        for chunk in chunks {
-            let (text, t) = try transcribeGuarded(chunk, mode: mode, language: language, depth: 0)
-            timing.add(t)
-            if !text.isEmpty { texts.append(text) }
-        }
-        return (texts.joined(separator: Engine.separator(language)), timing)
+        return try transcribeChunks(chunks, mode: mode, language: language)
     }
 
     /// Runs the model once on a second of silence and drops the text. `transcribe` skips silence, so this is the way
     /// to keep the GPU's clocks up: call it every 200 ms or so while someone is speaking, and the real transcription is
     /// fast when they stop (README, "Latency after idle").
     public func keepWarm() throws {
-        _ = try transcribeChunk(Engine.oneSecondOfSilence[...], mode: .clean, language: "en")
-    }
-
-    private static let oneSecondOfSilence = [Float](repeating: 0, count: 16000)
-
-    /// Chunk texts join with a space, except in languages written without spaces between words.
-    static func separator(_ language: String) -> String { language == "zh" || language == "ja" ? "" : " " }
-
-    static let silencePeakThreshold: Float = 1e-3  // -60 dBFS
-    private static let minRecoverySplitSamples = 4 * 16000
-
-    /// The most tokens a chunk's text can have: 25 a second (two per 80 ms encoder frame), several times faster than
-    /// speech, and a few more for very short chunks. A decoder that gets there has lost the audio.
-    static func tokenCap(encoderFrames: Int) -> Int { 2 * encoderFrames + 16 }
-
-    private static let maxRecoveryDepth = 2
-
-    static func peakAmplitude(_ samples: ArraySlice<Float>) -> Float {
-        guard !samples.isEmpty else { return 0 }
-        var peak: Float = 0
-        samples.withUnsafeBufferPointer { buf in
-            guard let base = buf.baseAddress else { return }
-            vDSP_maxmgv(base, 1, &peak, vDSP_Length(buf.count))
-        }
-        return peak
-    }
-
-    /// Detects autoregressive repetition loops (e.g. a 1–4 word phrase repeating ≥ 5 times in a row,
-    /// or a 1–8 word n-gram repeating enough to dominate the decoded window).
-    public static func hasLoop(_ text: String) -> Bool {
-        let words = text.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "'" }).map(String.init)
-        guard words.count >= 10 else { return false }
-        for span in 1...4 where words.count >= span * 5 {
-            var run = 1
-            var i = span
-            while i + span <= words.count {
-                if words[i..<(i + span)] == words[(i - span)..<i] {
-                    run += 1
-                    if run >= 5 { return true }
-                    i += span
-                } else {
-                    run = 1
-                    i += 1
-                }
-            }
-        }
-        for span in 2...min(8, words.count / 3) {
-            var counts: [String: Int] = [:]
-            var maxCount = 0
-            for i in 0...(words.count - span) {
-                let key = words[i..<(i + span)].joined(separator: " ")
-                let c = (counts[key] ?? 0) + 1
-                counts[key] = c
-                if c > maxCount { maxCount = c }
-            }
-            if maxCount >= 4 && maxCount * span * 2 >= words.count { return true }
-        }
-        return false
-    }
-
-    /// Finds the lowest-energy cut point near the midpoint of `chunk` for loop/cap recovery.
-    static func quietMidpoint(_ chunk: ArraySlice<Float>, win: Int) -> Int {
-        let base = chunk.startIndex, count = chunk.count
-        let mid = base + count / 2
-        let halfSearch = min(count / 4, 2 * 16000)
-        let start = max(base + count / 4, mid - halfSearch)
-        let end = min(base + count - count / 4, mid + halfSearch)
-        guard end - start > win else { return mid }
-        var best = Float.infinity, split = mid
-        var i = start
-        while i + win <= end {
-            var e: Float = 0
-            for j in 0..<win { let v = chunk[i + j]; e += v * v }
-            if e < best { best = e; split = i + win / 2 }
-            i += win
-        }
-        return split
-    }
-
-    /// One chunk, skipped when silent, and decoded again as two halves (split at the quietest point near the middle)
-    /// when the decoder loops or runs to its length cap without an end token.
-    private func transcribeGuarded(_ chunk: ArraySlice<Float>, mode: Mode, language: String, depth: Int) throws -> (String, Timing) {
-        guard Self.peakAmplitude(chunk) >= Self.silencePeakThreshold else { return ("", Timing()) }
-        let (text, t, hitCap) = try transcribeChunk(chunk, mode: mode, language: language)
-        if needsRecovery(chunk, text: text, hitCap: hitCap, depth: depth) {
-            return try recover(chunk, mode: mode, language: language, depth: depth, spent: t)
-        }
-        return (text, t)
-    }
-
-    func needsRecovery(_ chunk: ArraySlice<Float>, text: String, hitCap: Bool, depth: Int) -> Bool {
-        (hitCap || (!text.isEmpty && Self.hasLoop(text))) && depth < Self.maxRecoveryDepth
-            && chunk.count >= 2 * Self.minRecoverySplitSamples
-    }
-
-    private func recover(_ chunk: ArraySlice<Float>, mode: Mode, language: String, depth: Int, spent: Timing) throws -> (String, Timing) {
-        let cut = Self.quietMidpoint(chunk, win: cfg.mel.min_energy_window)
-        let (leftText, leftT) = try transcribeGuarded(chunk[chunk.startIndex..<cut], mode: mode, language: language, depth: depth + 1)
-        let (rightText, rightT) = try transcribeGuarded(chunk[cut..<chunk.endIndex], mode: mode, language: language, depth: depth + 1)
-        var total = spent
-        total.add(leftT)
-        total.add(rightT)
-        total.tokens = leftT.tokens + rightT.tokens
-        let combined = [leftText, rightText].filter { !$0.isEmpty }.joined(separator: Engine.separator(language))
-        return (combined, total)
-    }
-
-    /// Splits long audio at its quietest point near each 35 s boundary, as Cohere's feature extractor does.
-    static func split(_ audio: [Float], config c: Model.Config.Mel) -> [ArraySlice<Float>] {
-        let chunk = Int((c.max_clip_s * 16000).rounded()), context = Int((c.overlap_s * 16000).rounded())
-        let win = c.min_energy_window
-        var out: [ArraySlice<Float>] = []
-        var idx = 0
-        while idx < audio.count {
-            if idx + chunk >= audio.count { out.append(audio[idx...]); break }
-            let start = max(idx, idx + chunk - context), end = min(idx + chunk, audio.count)
-            var split = idx + chunk
-            if end > start {
-                if end - start <= win {
-                    split = (start + end) / 2
-                } else {
-                    var best = Float.infinity
-                    split = start
-                    var i = 0
-                    while i < end - start - win {
-                        var e: Float = 0
-                        for j in 0..<win { let v = audio[start + i + j]; e += v * v }
-                        e = (e / Float(win)).squareRoot()
-                        if e < best { best = e; split = start + i }
-                        i += win
-                    }
-                }
-            }
-            split = max(idx + 1, min(split, audio.count))
-            out.append(audio[idx..<split])
-            idx = split
-        }
-        return out
+        try transcribeSilence()
     }
 
     // MARK: - one chunk
@@ -688,20 +548,26 @@ public final class Engine {
         return (T, T1, T2, T3)
     }
 
-    /// One chunk's text, its timing, and whether the decoder ran to its length cap without an end token.
+    func transcribeChunk(_ audio: ArraySlice<Float>, mode: Mode, language: String) throws -> (String, Timing, Bool) {
+        let r = try readChunk(audio, mode: mode, language: language)
+        return (r.text, r.timing, r.hitCap)
+    }
+
+    /// One chunk's text, its timing, whether the decoder ran to its length cap without an end token, the
+    /// tokens it wrote and, with `confidence`, the probability of each.
     /// `heads`: capture the CTC input and run the boundary head. CTC scoring waits for the decoded text.
     /// They read two encoder blocks (8 and 18 on Nano, 8 and 24 on the 2.15B model), which only the GPU encoder has, so a chunk with heads always encodes on the GPU.
-    func transcribeChunk(_ audio: ArraySlice<Float>, mode: Mode, language: String, heads: AlignmentHeads? = nil) throws
-        -> (String, Timing, Bool) {
+    func readChunk(_ audio: ArraySlice<Float>, mode: Mode, language: String, heads: AlignmentHeads? = nil, confidence: Bool = false) throws
+        -> (text: String, timing: Timing, hitCap: Bool, ids: [Int], probs: [Float]) {
         var timing = Timing()
         let (T, T1, T2, T3) = frames(audio.count)
-        guard T >= 2 else { return ("", timing, false) }
+        guard T >= 2 else { return ("", timing, false, [], []) }
         if heads == nil, neural?.bucket(for: T) != nil {
             // mel on the GPU, the encoder on the Neural Engine, then back to the GPU for everything after
             let slot = slots[0]
             let t0 = Date()
-            guard let e = try encodeNeural(audio, slot, queue: gpu.queue, profiler: profiler) else { return ("", timing, false) }
-            let d = try decode(T3: T3, cross: slot.enc, mode: mode, language: language) { _ in }
+            guard let e = try encodeNeural(audio, slot, queue: gpu.queue, profiler: profiler) else { return ("", timing, false, [], []) }
+            let d = try decode(T3: T3, cross: slot.enc, mode: mode, language: language, confidence: confidence) { _ in }
             let crossKV = d.cb.gpuEndTime - d.cb.gpuStartTime
             timing.mel = e.copy
             timing.encoder = e.seconds - e.copy + crossKV
@@ -709,13 +575,13 @@ public final class Engine {
             timing.cpuEncode = d.cpuEncode
             timing.tokens = d.ids.count
             timing.steps = d.steps
-            return (detok.decode(d.ids), timing, d.hitCap)
+            return (detok.decode(d.ids), timing, d.hitCap, d.ids, d.probs)
         }
         let t0 = Date()
         audio.withUnsafeBytes { _ = memcpy(audioBuf.contents(), $0.baseAddress!, $0.count) }
         timing.mel = Date().timeIntervalSince(t0)  // the copy; the features themselves are made on the GPU
         let t1 = Date()
-        let d = try decode(T3: T3, cross: enc, mode: mode, language: language) { pass in
+        let d = try decode(T3: T3, cross: enc, mode: mode, language: language, confidence: confidence) { pass in
             encodeMel(pass, samples: audio.count, T: T, audio: audioBuf, mel: melBuf, stats: melStats)
             encodeEncoder(pass, T: T, T1: T1, T2: T2, T3: T3, heads: heads)
             heads?.encode(pass, T: T, T3: T3, mel: melBuf, melStats: melStats)
@@ -725,7 +591,7 @@ public final class Engine {
         timing.cpuEncode = d.cpuEncode
         timing.tokens = d.ids.count
         timing.steps = d.steps
-        return (detok.decode(d.ids), timing, d.hitCap)
+        return (detok.decode(d.ids), timing, d.hitCap, d.ids, d.probs)
     }
 
     /// Runs only mel + GPU encoder + word timestamp heads (skipping the decoder), for forced alignment of an existing transcript.
@@ -759,15 +625,13 @@ public final class Engine {
 
     /// The decoder over one chunk's encoder output in `cross` (T3 rows): `prefix` encodes anything that must run first
     /// in the same command buffer (the GPU encoder), then come the cross-attention keys and values, then the steps.
-    /// Returns the token ids, the first command buffer, the steps encoded, the CPU time spent encoding the first, and
-    /// whether the steps ran out before an end token.
-    private func decode(T3: Int, cross: MTLBuffer, mode: Mode, language: String, prefix: (Pass) throws -> Void) throws
-        -> (ids: [Int], cb: MTLCommandBuffer, steps: Int, cpuEncode: Double, hitCap: Bool) {
+    /// Returns the token ids, with `confidence` the softmax probability of each (otherwise none), the first command
+    /// buffer, the steps encoded, the CPU time spent encoding the first, and whether the steps ran out before an end token.
+    private func decode(T3: Int, cross: MTLBuffer, mode: Mode, language: String, confidence: Bool = false, prefix: (Pass) throws -> Void) throws
+        -> (ids: [Int], probs: [Float], cb: MTLCommandBuffer, steps: Int, cpuEncode: Double, hitCap: Bool) {
         // decoder state
-        guard let prompt = cfg.prompts[language]?[mode.rawValue] else {
-            let supported = cfg.prompts.keys.sorted().joined(separator: ", ")
-            throw EngineError.unsupported("unsupported language '\(language)' (this bundle was exported with: \(supported))")
-        }
+        let prompt = try cfg.prompt(language, mode)
+        if confidence { try prepareBeamSearch() }
         let tok = tokens.contents().assumingMemoryBound(to: Int32.self)
         for (i, id) in prompt.enumerated() { tok[i] = Int32(id) }
         let st = state.contents().assumingMemoryBound(to: Int32.self)
@@ -795,7 +659,12 @@ public final class Engine {
             let n = min(8, maxSteps - encodedSteps)
             let cbStep = gpu.queue.makeCommandBuffer()!
             let stepPass = Pass(cbStep, profiler: profiler)
-            encodeSteps(stepPass, count: n, S: T3, firstRows: encodedSteps == 0 ? prompt.count : 1)
+            let firstRows = encodedSteps == 0 ? prompt.count : 1
+            if confidence {
+                encodeScoredSteps(stepPass, bs: beamState!, score: .probability, count: n, S: T3, firstRows: firstRows)
+            } else {
+                encodeSteps(stepPass, count: n, S: T3, firstRows: firstRows)
+            }
             stepPass.end()
             cbStep.commit()
             inflight.append(cbStep)
@@ -803,10 +672,16 @@ public final class Engine {
         }
         for c in inflight { c.waitUntilCompleted() }
         if let error = cb.error ?? inflight.compactMap(\.error).first { throw error }
-        let count = Int(st[0]) + 2
-        let ids = (prompt.count..<min(count, maxLen)).map { Int(tok[$0]) }
-        return (ids, cb, encodedSteps, cpuEncode, st[1] == 0 && ids.count >= maxSteps)
+        let written = prompt.count..<Self.tokensWritten(st, maxLen: maxLen)
+        let ids = written.map { Int(tok[$0]) }
+        let probs = confidence ? Array(UnsafeBufferPointer(start: beamState!.probsBuf.contents().assumingMemoryBound(to: Float.self), count: maxLen)[written]) : []
+        return (ids, probs, cb, encodedSteps, cpuEncode, st[1] == 0 && ids.count >= maxSteps)
     }
+
+    /// The prompt and the tokens decoded after it, from the decoder state. A step that ends the text leaves the position
+    /// at the token before the one it wrote; a step that doesn't moves on to it. So when the steps run out first, the
+    /// slot after the position still holds a token of an earlier clip.
+    static func tokensWritten(_ st: UnsafePointer<Int32>, maxLen: Int) -> Int { min(Int(st[0]) + (st[1] == 0 ? 1 : 2), maxLen) }
 
     // MARK: - the Neural Engine path
 

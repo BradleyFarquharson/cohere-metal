@@ -65,17 +65,20 @@ class Encoder:
         return R.rms(x, self.fixed["enc.out_norm"], eps)
 
 
-def batch(rows, W, encoder, tok, prompt, eos):
-    xs, ts = [], []
+def batch(rows, W, encoder, tok):
+    eos, prompts = W.config["eos"], W.config["prompts"]
+    xs, ts, starts = [], [], []
     for r in rows:
+        prompt = (prompts[r.get("lang") or "en"] if "en" in prompts else prompts)["clean"]  # older exports: English only
         audio, _ = soundfile.read(r["wav"], dtype="float32")
         xs.append(encoder.subsample(R.mel(W, audio).to(DEV)))
+        starts.append(len(prompt) - 1)
         ts.append(prompt + tok.encode(r["hyp"], add_special_tokens=False).ids + [eos])
     T, n = -(-max(map(len, xs)) // 16) * 16, -(-max(map(len, ts)) // 16) * 16
     x = torch.stack([F.pad(t, (0, 0, 0, T - len(t))) for t in xs])
     mask = torch.tensor([[j < len(t) for j in range(T)] for t in xs], device=DEV)
     tokens = torch.tensor([t + [eos] * (n - len(t)) for t in ts], device=DEV)
-    asks = torch.tensor([[len(prompt) - 1 <= j < len(t) - 1 for j in range(n)] for t in ts], device=DEV)
+    asks = torch.tensor([[s <= j < len(t) - 1 for j in range(n)] for s, t in zip(starts, ts)], device=DEV)
     return x, mask, tokens, asks
 
 

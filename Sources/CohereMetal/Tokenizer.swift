@@ -76,4 +76,77 @@ final class Detokenizer {
         if text.hasPrefix(" ") { text.removeFirst() }
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
+
+    /// The words of `decode(ids)`, split as `WordTimes.splitWords` splits them, each with the geometric mean of the
+    /// probabilities (`probs`, one for each id) of the tokens that spell it. None when there are no probabilities.
+    func confidences(_ ids: [Int], probs: [Float]) -> [Engine.WordConfidence] {
+        guard !probs.isEmpty else { return [] }
+        var out: [Engine.WordConfidence] = [], word = "", tokens: [Int] = []
+        func endWord() {
+            guard !word.isEmpty else { return }
+            let mean = Self.mean(probs, of: tokens)
+            out += WordTimes.splitWords(word).map { .init(text: $0, confidence: mean) }
+            word = ""
+            tokens = []
+        }
+        for (character, spelledBy) in characters(ids) {
+            if character.isWhitespace {
+                endWord()
+            } else {
+                word.append(character)
+                tokens += spelledBy
+            }
+        }
+        endWord()
+        return out
+    }
+
+    /// The same for `words`, the text of `ids` as `tokens(of:)` splits it: that can differ from how the decoder wrote it.
+    func confidences(_ ids: [Int], probs: [Float], of words: [String]) -> [Engine.WordConfidence] {
+        guard !probs.isEmpty else { return [] }
+        let owners = characters(ids).flatMap { character, spelledBy in
+            WordTimes.splitWords(String(character)).joined().unicodeScalars.map { _ in spelledBy }
+        }
+        let lengths = words.map { $0.unicodeScalars.count { !$0.properties.isWhitespace } }
+        guard lengths.reduce(0, +) == owners.count else { return [] }
+        var at = 0
+        return zip(words, lengths).map { word, length in
+            defer { at += length }
+            return .init(text: word, confidence: Self.mean(probs, of: owners[at..<at + length].flatMap { $0 }))
+        }
+    }
+
+    /// The geometric mean of the probabilities of `tokens` (in order), each counted once.
+    private static func mean(_ probs: [Float], of tokens: [Int]) -> Double {
+        let once = tokens.indices.filter { $0 == 0 || tokens[$0] != tokens[$0 - 1] }.map { tokens[$0] }
+        return exp(once.reduce(0) { $0 + log(Double(probs[$1])) } / Double(once.count))
+    }
+
+    /// The characters `ids` spell, spaces included, each with the places in `ids` of the tokens that spell it.
+    private func characters(_ ids: [Int]) -> [(Character, [Int])] {
+        var bytes: [UInt8] = [], owners: [Int] = []  // the token each byte came from
+        for (i, id) in ids.enumerated() where id >= 0 && id < pieces.count && !special.contains(id) {
+            bytes += pieces[id]
+            owners += repeatElement(i, count: pieces[id].count)
+        }
+        // Byte tokens can spell broken UTF-8, which reads as U+FFFD in `decode`: longer or shorter than the bytes it stands for.
+        var text = "", owner: [Int] = []
+        var parser = Unicode.UTF8.ForwardParser(), rest = bytes.makeIterator(), at = 0
+        parsing: while true {
+            let scalar: Unicode.Scalar, length: Int
+            switch parser.parseScalar(from: &rest) {
+            case .valid(let encoded): (scalar, length) = (Unicode.UTF8.decode(encoded), encoded.count)
+            case .error(let count): (scalar, length) = ("\u{FFFD}", count)
+            case .emptyInput: break parsing
+            }
+            text.unicodeScalars.append(scalar)
+            owner += (0..<UTF8.width(scalar)).map { owners[at + min($0, length - 1)] }
+            at += length
+        }
+        var byte = 0
+        return text.map { character in
+            defer { byte += character.utf8.count }
+            return (character, Array(owner[byte..<byte + character.utf8.count]))
+        }
+    }
 }

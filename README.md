@@ -259,6 +259,10 @@ The model times every word itself, at 10 ms resolution, with two small heads on 
 let result = try engine.transcribe(samples, timestamps: true)
 for word in result.words { print(word.text, word.start, word.end) }  // seconds from the start of the audio
 
+// How sure the model was of each word, 0 to 1, with or without the times (not on the small models yet):
+let scored = try engine.transcribe(samples, confidence: true)
+for word in scored.wordConfidences where word.confidence < 0.6 { print("check:", word.text) }
+
 // Or force-align an existing transcript directly (encoder + alignment heads only):
 let aligned = try engine.align(samples, text: "Known transcript.", language: "en")
 ```

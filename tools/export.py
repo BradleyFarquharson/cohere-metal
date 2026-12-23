@@ -55,10 +55,16 @@ def load_dtype(snapshot: Path) -> torch.dtype:
     """Choose the format to load the model in, without losing precision.
 
     If all the weights are stored as bf16, as in Cohere's two models, load them as bf16. Otherwise load them as fp32.
+    Only the files transformers loads count: Cohere's folders also hold fp8_scales.safetensors, which is fp32.
     """
+    files, index = {"model.safetensors"}, snapshot / "model.safetensors.index.json"
+    if not (snapshot / "model.safetensors").is_file() and index.is_file():
+        files = set(json.loads(index.read_text())["weight_map"].values())
     dtypes = set()
-    for file in snapshot.glob("*.safetensors"):
-        with safe_open(file, "pt") as weights:
+    for file in files:
+        if not (snapshot / file).is_file():
+            return torch.float32
+        with safe_open(snapshot / file, "pt") as weights:
             dtypes |= {weights.get_slice(name).get_dtype() for name in weights.keys()}
     return torch.bfloat16 if "BF16" in dtypes and dtypes <= {"BF16", "I64"} else torch.float32
 

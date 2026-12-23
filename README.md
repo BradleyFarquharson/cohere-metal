@@ -1,6 +1,6 @@
 # cohere-metal
 
-[Cohere Transcribe 2.0 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) running on your Mac's GPU, on hand-written Metal kernels. There's no PyTorch, Core ML or MLX at runtime, unless you opt in to the [Neural Engine encoder](#the-neural-engine-encoder). It's Swift, about 1,000 lines of Metal, and one weights file.
+[Cohere Transcribe 2.0 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) running on your Mac's GPU, on hand-written Metal kernels. There's no PyTorch, Core ML or MLX at runtime, unless you opt in to the [Neural Engine encoder](#the-neural-engine-encoder). It's Swift, about 3,500 lines of Metal, and one weights file.
 
 On an M5 Pro it transcribes LibriSpeech test-clean at **397x real time** with a **1.77% word error rate**. That's the same accuracy as Cohere's own PyTorch code, and **5.9x faster**. A typical 6-second sentence comes back in about **15 ms**.
 
@@ -162,9 +162,18 @@ let (raw, _) = try engine.transcribe(samples, mode: .verbatim)
 
 An `Engine` handles one transcription at a time. Make one when your app starts and keep it.
 
+`Engine` runs standard Nano, the 8-bit model and the 2.15B model; the 200 MB and 132 MB ones need `CompactEngine`. `SpeechModels.open` looks in a model's folder and picks the right one. Both are a `SpeechModel`, so code written for that works with every model:
+
+```swift
+let model = try SpeechModels.open(folder)                   // any model's folder
+let (text, _) = try model.transcribe(samples, mode: .clean, language: "en")
+```
+
+The small models can't time words: asking them to throws `EngineError.unsupported`.
+
 The package builds for macOS 15 and iOS 18, so an app that still supports those can depend on it. There, `Engine()` throws `EngineError.needsMacOS26`, and the app can fall back to another engine.
 
-For Swift Concurrency apps, `CohereTranscriber` wraps `Engine` in an actor with serialized GPU access, automatic keep-warm while speaking, and explicit `unload()` / `load()` memory management:
+For Swift Concurrency apps, `CohereTranscriber` wraps any of the models in an actor with serialized GPU access, automatic keep-warm while speaking, and explicit `unload()` / `load()` memory management:
 
 ```swift
 let transcriber = try CohereTranscriber()
@@ -188,6 +197,7 @@ curl -s -X POST http://127.0.0.1:8080/v1/audio/align -F file=@clip.wav -F text="
 - **Endpoints.** `GET /health` names the model, chip and GPU profile. `POST /v1/warmup` wakes the GPU clocks after idle (see "Latency after idle"). `POST /v1/audio/transcriptions` takes a multipart `file` plus optional `language`, `mode` (`clean` or `verbatim`) and `timestamps`; it answers with `text`, `timing_ms`, and `words` when asked. `POST /v1/audio/align` takes a `file` and its `text`.
 - **Audio.** Anything macOS can decode, sent as a multipart file or as the raw request body. Raw 16 kHz mono PCM, as signed 16-bit little-endian samples, works with `Content-Type: audio/pcm`, up to 64 MiB per request (about 35 minutes of 16 kHz mono WAV).
 - **Errors.** A failed request answers `{"error": ...}` with a status that says whose fault it was: `400` for a malformed request or audio that can't be decoded, `422` when the engine works but can't do the job as asked (a language the bundle wasn't exported with, word times from an export without the timestamp heads, a clip too long to align), and `500` when the engine or GPU failed.
+- **Models.** Add `--compact <dir>` to serve the 200 MB or 132 MB model. Those answer `422` to requests for word times.
 - **Scope.** It listens on 127.0.0.1 by default and handles one request at a time, the same as one `Engine`. It refuses requests that come from web pages, but it has no authentication, so only bind it to another address on a network you trust.
 
 ## Word timestamps
@@ -280,7 +290,8 @@ One row of the CTC head that times words (`aux_ctc.heads.8`, the row for the Gre
 ## Layout
 
 ```
-Sources/CohereMetal/    the engine: Engine.swift (the passes), Kernels.metal (every GPU kernel), Model.swift (weights);
+Sources/CohereMetal/    SpeechModel.swift (what every model can do) and Chunks.swift (long recordings, silence, retries);
+                        the engine: Engine.swift (the passes), Kernels.metal (its GPU kernels), Model.swift (weights);
                         word timestamps in AlignmentHeads.swift + Alignment.metal (GPU) and WordTimes.swift (CPU)
 Sources/cohere-metal/   the CLI; Server.swift is `cohere-metal serve`
 tools/export.py         Hugging Face model -> weights.bin + index.json + vocab.json + alignment.json

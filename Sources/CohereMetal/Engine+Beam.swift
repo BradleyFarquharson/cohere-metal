@@ -87,30 +87,8 @@ extension Engine {
     public func transcribeBeam(_ audio: [Float], mode: Mode = .clean, language: String = "en",
                                beamWidth: Int = 4, marginTau: Float = 0.5, lengthAlpha: Double = 0.8,
                                maxBeamTokens: Int? = nil, isCancelled: () -> Bool = { false }) throws -> BeamResult {
-        try prepareBeamSearch()
-        let limit = Int((cfg.mel.max_clip_s - cfg.mel.overlap_s) * 16000)
-        let chunks = audio.count <= limit ? [audio[...]] : Engine.split(audio, config: cfg.mel)
-        var texts: [String] = [], greedyTexts: [String] = []
-        var minMargin: Float = 1e9, anyBeam = false
-        var totalTiming = Timing()
-        var tokens = 0
-        var reachedEnd = true
-        for chunk in chunks {
-            guard Engine.peakAmplitude(chunk) >= Engine.silencePeakThreshold else { continue }
-            if isCancelled() { throw CancellationError() }
-            let r = try transcribeChunkBeam(chunk, mode: mode, language: language, beamWidth: beamWidth, marginTau: marginTau,
-                                            lengthAlpha: lengthAlpha, maxBeamTokens: maxBeamTokens, isCancelled: isCancelled)
-            totalTiming.add(r.timing)
-            tokens += r.tokens
-            reachedEnd = reachedEnd && r.reachedEnd
-            if !r.text.isEmpty { texts.append(r.text) }
-            if !r.greedyText.isEmpty { greedyTexts.append(r.greedyText) }
-            if r.minMargin < minMargin { minMargin = r.minMargin }
-            if r.didBeam { anyBeam = true }
-        }
-        let sep = Engine.separator(language)
-        return BeamResult(text: texts.joined(separator: sep), greedyText: greedyTexts.joined(separator: sep),
-                          minMargin: minMargin, didBeam: anyBeam, timing: totalTiming, tokens: tokens, reachedEnd: reachedEnd)
+        try transcribeChunksBeam(chunks(audio), mode: mode, language: language, beamWidth: beamWidth, marginTau: marginTau,
+                                 lengthAlpha: lengthAlpha, maxBeamTokens: maxBeamTokens, isCancelled: isCancelled)
     }
 
     private func encodeGreedyMarginSteps(_ pass: Pass, bs: BeamState, count: Int, S: Int, firstRows: Int) {
@@ -279,14 +257,14 @@ extension Engine {
         return (0..<k).map { (topIds[$0], Double(topVals[$0]) - lse) }
     }
 
-    private func transcribeChunkBeam(_ audio: ArraySlice<Float>, mode: Mode, language: String, beamWidth: Int, marginTau: Float,
-                                     lengthAlpha: Double, maxBeamTokens: Int?, isCancelled: () -> Bool) throws -> BeamResult {
+    func transcribeChunkBeam(_ audio: ArraySlice<Float>, mode: Mode, language: String, beamWidth: Int, marginTau: Float,
+                             lengthAlpha: Double, maxBeamTokens: Int?, isCancelled: () -> Bool) throws -> BeamResult {
         var timing = Timing()
         let (T, T1, T2, T3) = frames(audio.count)
         guard T >= 2 else {
             return BeamResult(text: "", greedyText: "", minMargin: 1e9, didBeam: false, timing: timing, tokens: 0, reachedEnd: true)
         }
-        guard let prompt = cfg.prompts[language]?[mode.rawValue] else { throw EngineError.badModel("unsupported lang \(language)") }
+        let prompt = try cfg.prompt(language, mode)
         let bs = beamState!
         let B = min(max(beamWidth, 1), BeamState.maxBeams)
 

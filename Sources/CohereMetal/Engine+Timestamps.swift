@@ -39,12 +39,10 @@ extension Engine {
             alignment = (try AlignmentHeads(gpu: gpu, model: model), try AlignmentTokenizer(folder: model.folder))
         }
         let mel = model.config.mel
-        let limit = Int((mel.max_clip_s - mel.overlap_s) * 16000)
-        let chunks = audio.count <= limit ? [audio[...]] : Engine.split(audio, config: mel)
         var out = Timed()
         // Each chunk's times start where the frames of the chunks before it end, as transformers offsets them.
         var offset = 0
-        for chunk in chunks {
+        for chunk in chunks(audio) {
             try timeChunk(chunk, mode: mode, language: language, offset: offset, depth: 0, into: &out)
             offset += chunk.count / mel.hop
         }

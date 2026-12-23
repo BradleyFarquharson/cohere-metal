@@ -50,12 +50,11 @@ def main():
     a = a.parse_args()
     from tokenizers import Tokenizer
     W, W2, W3 = R.Weights(R.DIR), R.Weights(a.two), R.Weights(a.three)
-    prompt = W.config["prompts"]; prompt = prompt.get("en", prompt)["clean"]
     packed = [p.name[:-4] for p in (a.two / "codes").iterdir() if (a.three / "codes" / p.name).exists()]
     teacher, decoder, student, sdec = Encoder(W), Decoder(W), ProbeEncoder(W2), Decoder(W2)
     student.step = {n: (W3[n] - W2[n]).half().to(DEV) for n in packed}
     sdec.mul = lambda x, n: Probe.apply(x, sdec.t[n], student.step[n], n) if n in student.step else x @ sdec.t[n].float().T
-    env = (W, teacher, Tokenizer.from_file(a.tokenizer), prompt, W.config["eos"])
+    env = (W, teacher, Tokenizer.from_file(a.tokenizer))
     size = {n: W2[n].numel() / 8e6 for n in packed}  # one more bit each
     rows = [r for r in map(json.loads, open(a.train)) if 1.5 < r["dur"] <= 22 and r.get("hyp")]
     rows = sorted(random.Random(2).sample(rows, min(a.clips, len(rows))), key=lambda r: r["dur"])

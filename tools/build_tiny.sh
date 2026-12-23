@@ -8,8 +8,9 @@
 #
 # Needs: the full model (tools/export.py), the 200 MB model (tools/build_compact.sh), the release build
 # (swift build -c release), .venv with tools/requirements.txt, and Xcode's command line tools (it compiles a little C).
-# Downloads LibriSpeech dev-clean and dev-other (650 MB) to ~/.cache/librispeech for calibration if they aren't there.
-# Takes about 3 minutes on an M5 Pro after the downloads; another size after that takes under one.
+# Calibrates on 800 clips in 14 languages. Downloads LibriSpeech dev-clean and dev-other (650 MB, English) to
+# ~/.cache/librispeech and the start of FLEURS dev (13 other languages) to ~/.cache/fleurs if they aren't there.
+# Takes 4 to 7 minutes on an M5 Pro after the downloads; another size after that takes about one.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -21,6 +22,7 @@ py="${PYTHON:-$PWD/.venv/bin/python}"
 bin=.build/release/cohere-metal
 extra="${1:-12}"
 libri="$HOME/.cache/librispeech/LibriSpeech"
+fleurs="$HOME/.cache/fleurs"
 unset COHERE_METAL_COMPACT  # eval would read it, and run that model instead of the full one
 export COHERE_METAL_DIR="$full" OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
 
@@ -37,19 +39,24 @@ done
 tokenizer="$("$py" -c 'from huggingface_hub import hf_hub_download as d; print(d("CohereLabs/cohere-transcribe-2.0-nano", "tokenizer.json"))')"
 
 mkdir -p "$work"
-if [ ! -f "$work/coded" ]; then
-    echo "1/4 How each matrix's input looks on 400 clips of real speech"
-    "$py" - "$libri" > "$work/clips.jsonl" <<'PY'
+if [ ! -f "$work/coded-14" ]; then
+    echo "1/4 How each matrix's input looks on 800 clips of real speech"
+    "$py" tools/fleurs.py "$fleurs" --clips 40
+    "$py" - "$libri" "$fleurs" > "$work/clips.jsonl" <<'PY'
 import json, random, sys
 from pathlib import Path
-for part, n in (("dev-clean", 160), ("dev-other", 240)):
+clip = lambda wav, lang: print(json.dumps({"id": str(wav), "wav": str(wav), "lang": lang}))
+for part, n in (("dev-clean", 112), ("dev-other", 168)):  # English is a third of the clips
     for p in random.Random(7).sample(sorted(Path(sys.argv[1], part).rglob("*.flac")), n):
-        print(json.dumps({"id": str(p), "wav": str(p)}))
+        clip(p, "en")
+for f in sorted(Path(sys.argv[2], "dev").glob("*.jsonl")):
+    for line in f.read_text().splitlines()[:40]:
+        clip(json.loads(line)["wav"], f.stem)
 PY
-    $bin calibrate --manifest "$work/clips.jsonl" --out "$work/hessians" --limit 400
+    $bin calibrate --manifest "$work/clips.jsonl" --out "$work/hessians" --limit 800
     $bin eval --manifest "$work/clips.jsonl" --out "$work/text.jsonl"
     "$py" -c 'import json, sys
-for r in map(json.loads, open(sys.argv[1])): print(json.dumps({"wav": r["id"], "dur": r.get("dur", 0), "hyp": r.get("hyp")}))' \
+for r in map(json.loads, open(sys.argv[1])): print(json.dumps({"wav": r["id"], "lang": r["lang"], "dur": r.get("dur", 0), "hyp": r.get("hyp")}))' \
         "$work/text.jsonl" > "$work/speech.jsonl"
     "$py" tools/trellis_decoder_stats.py "$work/hessians" --train "$work/speech.jsonl" --tokenizer "$tokenizer"
     for bits in 2 3; do
@@ -57,13 +64,13 @@ for r in map(json.loads, open(sys.argv[1])): print(json.dumps({"wav": r["id"], "
         "$py" tools/trellis.py "$work/hessians" "$work/bits$bits" --bits $bits
         "$py" tools/trellis.py "$work/hessians" "$work/bits$bits" --bits $bits --decoder
     done
-    touch "$work/coded"
+    touch "$work/coded-14"
 fi
 echo "4/4 Writing the model to $out"
 case "$extra" in
     0) pick="$work/bits2" ;;
     all) pick="$work/bits3" ;;
-    *) "$py" tools/trellis_mix.py "$work/bits2" "$work/bits3" --train "$work/speech.jsonl" --tokenizer "$tokenizer" --mb "$extra" --out "$work/mix"
+    *) "$py" tools/trellis_mix.py "$work/bits2" "$work/bits3" --train "$work/speech.jsonl" --tokenizer "$tokenizer" --mb "$extra" --clips 480 --out "$work/mix"
        pick="$work/mix$extra" ;;
 esac
 "$py" tools/export_trellis.py "$base" "$out" --codes "$pick"

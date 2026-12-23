@@ -3,7 +3,7 @@
 
     trellis_decoder_stats.py <out_dir> --train clips.jsonl --tokenizer tokenizer.json
 
-A clips file has {"wav", "dur", "hyp"} per line, with the full model's own text as hyp.
+A clips file has {"wav", "dur", "hyp"} per line, with the full model's own text as hyp, and "lang" unless it is English.
 """
 import argparse, json, sys
 from pathlib import Path
@@ -23,9 +23,8 @@ def main():
     a = a.parse_args()
     from tokenizers import Tokenizer
     W = R.Weights(R.DIR)
-    prompt = W.config["prompts"]; prompt = prompt.get("en", prompt)["clean"]
     enc, dec = Encoder(W), Decoder(W)
-    env = (W, enc, Tokenizer.from_file(a.tokenizer), prompt, W.config["eos"])
+    env = (W, enc, Tokenizer.from_file(a.tokenizer))
     rows = [r for r in map(json.loads, open(a.train)) if 1.5 < r["dur"] <= 22 and r.get("hyp")]
     rows = sorted(rows, key=lambda r: r["dur"])
     H, n = {}, {}

@@ -205,7 +205,7 @@ do {
             let result = try model.transcribe(audio, mode: mode, language: language, timestamps: timestamps)
             let t = result.timing
             if let subtitles {
-                print(Subtitles.render(result.words, format: subtitles), terminator: "")
+                print(Subtitles.render(result.words, of: result.text, format: subtitles), terminator: "")
             } else if timestamps {
                 var json: [String: Any] = ["text": result.text,
                                            "words": result.words.map { ["text": $0.text, "start": $0.start, "end": $0.end] }]
@@ -231,7 +231,7 @@ do {
         let audio = try readAudio(parsed.audio)
         let aligned = try engine.align(audio, text: transcriptText, language: parsed.language ?? "en")
         if let subtitles {
-            print(Subtitles.render(aligned.words, format: subtitles), terminator: "")
+            print(Subtitles.render(aligned.words, of: transcriptText, format: subtitles), terminator: "")
         } else {
             var json: [String: Any] = [
                 "text": transcriptText,
@@ -630,13 +630,15 @@ func fail0(_ message: String) {
 /// Subtitles from word times: a cue ends at the end of a sentence, before a line passes 42 characters or 6 seconds,
 /// or at a pause of over a second.
 enum Subtitles {
-    static func render(_ words: [Engine.Word], format: String) -> String {
-        var cues: [[Engine.Word]] = []
-        for word in words {
+    static func render(_ words: [Engine.Word], of transcript: String, format: String) -> String {
+        typealias Timed = (text: String, start: Double, end: Double)
+        func line(_ cue: [Timed]) -> String { cue.map(\.text).joined().trimmingCharacters(in: .whitespaces) }
+        var cues: [[Timed]] = []
+        for (text, word) in zip(written(words, in: transcript), words) {
+            let word = (text: text, start: word.start, end: word.end)
             if let cue = cues.last, let last = cue.last {
-                let length = cue.reduce(0) { $0 + $1.text.count + 1 } + word.text.count
-                let ended = last.text.last.map { ".?!".contains($0) } ?? false
-                if !ended && length <= 42 && word.end - cue[0].start <= 6 && word.start - last.end <= 1 {
+                let ended = last.text.last.map { ".?!。？！".contains($0) } ?? false
+                if !ended && line(cue + [word]).count <= 42 && word.end - cue[0].start <= 6 && word.start - last.end <= 1 {
                     cues[cues.count - 1].append(word)
                     continue
                 }
@@ -652,8 +654,44 @@ enum Subtitles {
         for (i, cue) in cues.enumerated() {
             if format == "srt" { out += "\(i + 1)\n" }
             out += "\(stamp(cue[0].start)) --> \(stamp(cue.last!.end))\n"
-            out += cue.map(\.text).joined(separator: " ") + "\n\n"
+            out += line(cue) + "\n\n"
         }
+        return out
+    }
+
+    /// Each word as the transcript writes it, with a space before it if there is one. Chinese and Japanese are timed by
+    /// token, without the punctuation, so each word gets back what follows it, and the opening quotes and brackets before it.
+    private static func written(_ words: [Engine.Word], in transcript: String) -> [String] {
+        // The words are normalized (NFKC). `from`: the character of the transcript each normalized scalar comes from.
+        let text = Array(transcript)
+        var scalars: [Unicode.Scalar] = [], from: [Int] = []
+        for (i, character) in text.enumerated() {
+            let normalized = String(character).precomposedStringWithCompatibilityMapping.unicodeScalars
+            scalars += normalized
+            from += repeatElement(i, count: normalized.count)
+        }
+        func opens(_ c: Character) -> Bool {
+            [.openPunctuation, .initialPunctuation].contains(c.unicodeScalars.first!.properties.generalCategory)
+        }
+        var out: [String] = [], next = 0, end = 0  // the first scalar, and the first character, after the words so far
+        for word in words {
+            let spelling = Array(word.text.unicodeScalars)
+            guard let at = scalars[next...].firstRange(of: spelling)?.lowerBound else {
+                out.append(" " + word.text)
+                continue
+            }
+            next = at + spelling.count
+            let start = max(from[at], end), gap = text[end..<start]
+            let space = gap.lastIndex(where: \.isWhitespace)
+            // with a space between, what touches each word is its own; without one, only opening quotes and brackets are the next word's
+            let cut = out.isEmpty ? gap.startIndex : gap.lastIndex { !opens($0) }.map { $0 + 1 } ?? gap.startIndex
+            let closing = space == nil ? gap[..<cut] : gap.prefix { !$0.isWhitespace }
+            let opening = gap[(space.map { $0 + 1 } ?? cut)...]
+            if !out.isEmpty { out[out.count - 1] += closing }
+            end = max(end, from[next - 1] + 1)
+            out.append((out.isEmpty || space != nil ? " " : "") + opening + text[start..<end])
+        }
+        if !out.isEmpty { out[out.count - 1] += text[end...].prefix { !$0.isWhitespace } }
         return out
     }
 }

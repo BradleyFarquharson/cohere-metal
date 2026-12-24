@@ -141,7 +141,8 @@ final class DraftTests: XCTestCase {
             XCTAssertEqual(r.settled, Array(truth.prefix(r.settled.count)), what)
             XCTAssertLessThanOrEqual(r.settled.count, maxSteps, what)
             if r.done == 1 { XCTAssertEqual(r.settled.count, min(truth.count, maxSteps), what) } else { XCTAssertEqual(r.done, 2, what) }
-            XCTAssertEqual(r.grids, [UInt32](repeating: 0, count: 21), "\(what): later rounds should have nothing to do")
+            // an empty guess is given up before the first round, which is what would set these
+            if !guess.isEmpty { XCTAssertEqual(r.grids, [UInt32](repeating: 0, count: 21), "\(what): later rounds should have nothing to do") }
             if wrong == 0 { XCTAssertLessThanOrEqual(r.rounds, n / (rows - 1) + 3, what) }
             if wrong == 1, n > 20 {
                 XCTAssertEqual(r.done, 2, what)

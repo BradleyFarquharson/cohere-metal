@@ -553,20 +553,20 @@ public final class Engine: ChunkModel {
         return (r.text, r.timing, r.hitCap)
     }
 
-    /// One chunk's text, its timing, whether the decoder ran to its length cap without an end token, and with
-    /// `confidence` how sure it was of each word.
+    /// One chunk's text, its timing, whether the decoder ran to its length cap without an end token, the
+    /// tokens it wrote and, with `confidence`, the probability of each.
     /// `heads`: capture the CTC input and run the boundary head. CTC scoring waits for the decoded text.
     /// They read two encoder blocks (8 and 18 on Nano, 8 and 24 on the 2.15B model), which only the GPU encoder has, so a chunk with heads always encodes on the GPU.
     func readChunk(_ audio: ArraySlice<Float>, mode: Mode, language: String, heads: AlignmentHeads? = nil, confidence: Bool = false) throws
-        -> (text: String, timing: Timing, hitCap: Bool, confidences: [WordConfidence]) {
+        -> (text: String, timing: Timing, hitCap: Bool, ids: [Int], probs: [Float]) {
         var timing = Timing()
         let (T, T1, T2, T3) = frames(audio.count)
-        guard T >= 2 else { return ("", timing, false, []) }
+        guard T >= 2 else { return ("", timing, false, [], []) }
         if heads == nil, neural?.bucket(for: T) != nil {
             // mel on the GPU, the encoder on the Neural Engine, then back to the GPU for everything after
             let slot = slots[0]
             let t0 = Date()
-            guard let e = try encodeNeural(audio, slot, queue: gpu.queue, profiler: profiler) else { return ("", timing, false, []) }
+            guard let e = try encodeNeural(audio, slot, queue: gpu.queue, profiler: profiler) else { return ("", timing, false, [], []) }
             let d = try decode(T3: T3, cross: slot.enc, mode: mode, language: language, confidence: confidence) { _ in }
             let crossKV = d.cb.gpuEndTime - d.cb.gpuStartTime
             timing.mel = e.copy
@@ -575,7 +575,7 @@ public final class Engine: ChunkModel {
             timing.cpuEncode = d.cpuEncode
             timing.tokens = d.ids.count
             timing.steps = d.steps
-            return (detok.decode(d.ids), timing, d.hitCap, detok.confidences(d.ids, probs: d.probs))
+            return (detok.decode(d.ids), timing, d.hitCap, d.ids, d.probs)
         }
         let t0 = Date()
         audio.withUnsafeBytes { _ = memcpy(audioBuf.contents(), $0.baseAddress!, $0.count) }
@@ -591,7 +591,7 @@ public final class Engine: ChunkModel {
         timing.cpuEncode = d.cpuEncode
         timing.tokens = d.ids.count
         timing.steps = d.steps
-        return (detok.decode(d.ids), timing, d.hitCap, detok.confidences(d.ids, probs: d.probs))
+        return (detok.decode(d.ids), timing, d.hitCap, d.ids, d.probs)
     }
 
     /// Runs only mel + GPU encoder + word timestamp heads (skipping the decoder), for forced alignment of an existing transcript.

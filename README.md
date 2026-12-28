@@ -361,3 +361,5 @@ bench/                  LibriSpeech download, runners and scoring
 ## License
 
 The code is under the MIT License. The model weights are Cohere's, under Apache 2.0. See the [model card](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano).
+
+If you use cohere-metal in your app, keep the [MIT license](LICENSE) with it, and please credit Bradley Farquharson with a link to [this repo](https://github.com/BradleyFarquharson/cohere-metal).
